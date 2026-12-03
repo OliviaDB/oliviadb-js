@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: Apache-2.0
+// Against a real oliviadb-server named by OLIVIADB_SERVER_URL, OLIVIADB_API_KEY, OLIVIADB_ADMIN_KEY.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { OliviaDbClient, OliviaDbError, u64 } from "../src/index.ts";
+
+const url = process.env.OLIVIADB_SERVER_URL;
+const skip = url ? false : "OLIVIADB_SERVER_URL not set";
+
+test("remember, recall, expand, path", { skip }, async () => {
+  const oliviadb = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
+  await oliviadb.remember({
+    thread: "ts",
+    text: "Ann works at Acme.",
+    step_id: "ts-1",
+    entities: ["Ann"],
+    facts: [{ entity: "Ann", attr: "employer", value: "Acme" }],
+  });
+  const r = await oliviadb.recall({ query: "Where does Ann work?", budget: 300 });
+  assert.match(r.text, /Acme/);
+  const e = await oliviadb.expand(r.pack, r.items[0].ref);
+  assert.ok(typeof e.text === "string");
+  const p = await oliviadb.path("ENTITY=Ann");
+  assert.equal((p.facts as Array<{ value: string }>)[0].value, "Acme");
+});
+
+test("errors are problem documents", { skip }, async () => {
+  await assert.rejects(
+    new OliviaDbClient({ baseUrl: url!, apiKey: "wrong" }).recall({ query: "x", budget: 100 }),
+    (e: unknown) => e instanceof OliviaDbError && e.status === 401 && !e.retryable,
+  );
+  const oliviadb = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
+  // A key without the admin profile is refused an admin route (when the server was given
+  // one: a server with a single key, as a Docker image, has none).
+  if (process.env.OLIVIADB_API_KEY !== process.env.OLIVIADB_ADMIN_KEY) {
+    await assert.rejects(oliviadb.exportSubject("Ann"), (e: unknown) => e instanceof OliviaDbError && e.status === 403);
+  }
+});
+
+test("watch events", { skip }, async () => {
+  const oliviadb = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
+  const id = await oliviadb.watch({ entities: ["Zed"] });
+  const ac = new AbortController();
+  const first = (async () => {
+    for await (const ev of oliviadb.events(id, { signal: ac.signal })) return ev;
+  })();
+  await oliviadb.remember({
+    thread: "ts",
+    text: "Zed lives in Riga.",
+    step_id: "ts-w",
+    entities: ["Zed"],
+    facts: [{ entity: "Zed", attr: "city", value: "Riga" }],
+  });
+  const ev = await Promise.race([first, new Promise((_, rej) => setTimeout(() => rej(new Error("no event")), 120000))]);
+  ac.abort();
+  assert.equal((ev as { id: string }).id, "0");
+});
+
+test("erasure needs a confirmation", { skip }, async () => {
+  const admin = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_ADMIN_KEY });
+  const r = await admin.eraseSubject("Nobody");
+  assert.ok((r.input_required as { confirm: { params: { url: string } } }).confirm.params.url);
+  await assert.rejects(
+    admin.eraseSubject("Nobody", r.request_state as string),
+    (e: unknown) => e instanceof OliviaDbError && e.status === 403,
+  );
+});
+
+test("transaction times above 2^53 stay exact", { skip }, async () => {
+  const oliviadb = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
+  const w = await oliviadb.remember({
+    thread: "ts",
+    text: "Kai works at Initech.",
+    step_id: "ts-big",
+    entities: ["Kai"],
+    facts: [{ entity: "Kai", attr: "employer", value: "Initech" }],
+  });
+  assert.equal(typeof w.wts, "string");
+  assert.ok(u64(w.wts as string) > BigInt(Number.MAX_SAFE_INTEGER));
+  // The exact time as a bigint and as the string received: read-your-writes holds.
+  for (const min_ts of [u64(w.wts as string), w.wts as string]) {
+    const r = await oliviadb.recall({ query: "Where does Kai work?", budget: 300, min_ts });
+    assert.match(r.text, /Initech/);
+  }
+});

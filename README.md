@@ -1,0 +1,90 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<p align="center"><img src="docs/assets/logo.png" alt="OliviaDB" width="200"></p>
+
+<h1 align="center">OliviaDB for JavaScript and TypeScript</h1>
+
+<p align="center">
+  <a href="https://github.com/OliviaDB/oliviadb-js/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/OliviaDB/oliviadb-js/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="https://github.com/OliviaDB/oliviadb-js/releases"><img alt="Release" src="https://img.shields.io/github/v/release/OliviaDB/oliviadb-js?include_prereleases&sort=semver"></a>
+  <a href="LICENSE"><img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue"></a>
+  <a href="https://docs.olivia-db.com/"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.olivia--db.com-informational"></a>
+  <img alt="Node 22.18+" src="https://img.shields.io/badge/node-22.18%2B-orange">
+</p>
+
+<p align="center">
+  <a href="https://olivia-db.com/">Website</a> ·
+  <a href="https://docs.olivia-db.com/">Docs</a> ·
+  <a href="CHANGELOG.md">Changelog</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+The TypeScript client of OliviaDB's network API and the adapters that connect agent frameworks
+to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
+
+## Quick start
+
+A server from the core image, its generated API key and certificate, and the client built
+from this repository (until the first npm release):
+
+```sh
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:main
+until curl -fsk https://localhost:8443/readyz; do sleep 1; done
+docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
+export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
+git clone https://github.com/OliviaDB/oliviadb-js && cd oliviadb-js
+npm ci && npm run build --workspace @olivia-db/client
+cat > quickstart.mjs <<'JS'
+import { OliviaDbClient } from "@olivia-db/client";
+
+const db = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_API_KEY });
+await db.remember({ thread: "t1", step_id: "ann-1", text: "Ann works at Acme.",
+  facts: [{ entity: "Ann", attr: "employer", value: "Acme" }] });
+console.log((await db.recall({ query: "Where does Ann work?", budget: 300 })).text);
+console.log((await db.stateUpdate({ namespace: ["demo"], key: "visits", ops: [{ op: "inc", path: "/n", by: 1 }] })).value);
+JS
+node quickstart.mjs
+```
+
+`baseUrl` may list every node of a high-availability pair; the client follows the primary.
+Failures throw `OliviaDbError` (an RFC 9457 problem document); retryable ones are retried
+as the network API defines. Transaction times and ids above 2^53 - 1 arrive as strings
+(`u64()` gives a bigint).
+
+## Native protocol
+
+`@olivia-db/client/native` (Node.js) speaks OliviaDB's native protocol: one long-lived
+connection (TCP, TLS or a Unix socket) carrying many requests at once. Reads come back in
+rows (each node's key and value bytes, decoded only when a field is read); writes are
+acknowledged in JSON (the HTTP route's status and answer); agent memory and state stay on
+HTTP (`OliviaDbClient`).
+
+```ts
+import { NativeClient } from "@olivia-db/client/native";
+// TLS (the image's native port, OLIVIADB_NATIVE=1); caFile for its self-signed certificate.
+const db = await NativeClient.connectTls("localhost", 7655, "token", apiKey, { caFile: "oliviadb-ca.pem" });
+const rows = await db.get("Shelf/s1", { tree: "true" });
+for (const n of rows.nodes()) console.log(n.desc.typeName, n.str(n.desc.field("label")!));
+db.close();
+```
+
+## What is here
+
+| Directory | What |
+|---|---|
+| `oliviadb-client/` | `@olivia-db/client`: memory, paths, agent state, native aggregates, change streams, on `fetch`; a list of node URLs with failover to the primary |
+| `adapters/ai-sdk/` | Vercel AI SDK tools |
+| `adapters/mastra/` | Mastra memory |
+| `docs/adapters.md` | what each adapter maps and how it was measured |
+
+The contract is the network API of the specification repository (`oliviadb-spec`,
+`oliviadb-api.openapi.json`); `COMPATIBILITY.md` there lists which server versions each
+release of this client works with.
+
+## Checks
+
+`./check.sh` builds and type-checks the packages, runs ESLint and Prettier, the client's and
+the adapters' tests against a live server (`tools/test-server.sh`): `OLIVIADB_SERVER_URL` with `OLIVIADB_API_KEY` (and
+`OLIVIADB_ADMIN_KEY`); or `OLIVIADB_IMAGE=<image>`, a Docker image of OliviaDB given a certificate made by
+the script; otherwise `OLIVIADB_CORE` (default `../oliviadb`, a clone beside this repository), from which
+`oliviadb-server` is built with cargo. Node 22.18 or later (the tests run `.ts` files directly).

@@ -1,0 +1,35 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Everything this repository checks: npm ci (the workspaces: the client and the adapters),
+# the packages built (dist/, declarations), tsc --strict type checks, ESLint and Prettier,
+# the client's and the adapters' tests against a live OliviaDB server (tools/test-server.sh:
+# OLIVIADB_SERVER_URL, OLIVIADB_IMAGE or OLIVIADB_CORE, default a server built from the core
+# at ../oliviadb), and the npm packages' contents.
+set -eu
+cd "$(dirname "$0")"
+step() { printf '\n== %s\n' "$*"; }
+step "npm ci"
+npm ci --no-audit --no-fund
+step build
+npm run -s build --workspaces
+step typecheck
+npm run -s typecheck --workspaces
+step lint
+npx eslint .
+npx prettier --check .
+step "live server"
+. tools/test-server.sh
+step tests
+npm test --workspaces
+step packages
+# Each package ships its built code, declarations and sources, nothing else.
+for w in oliviadb-client adapters/ai-sdk adapters/mastra; do
+  files=$(cd "$w" && npm pack --dry-run --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(sorted(f["path"] for f in json.load(sys.stdin)[0]["files"])))')
+  for f in $files; do
+    case "$f" in dist/*|src/*|package.json|README.md|LICENSE) ;; *) echo "package $w ships $f"; exit 1 ;; esac
+  done
+  case " $files " in *" dist/index.js "*) ;; *) echo "package $w lacks dist/index.js"; exit 1 ;; esac
+  echo "$w: $files"
+done
+echo
+echo "check.sh: all checks passed"

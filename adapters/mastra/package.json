@@ -1,0 +1,38 @@
+{
+  "name": "@olivia-db/mastra",
+  "version": "0.1.0",
+  "description": "Mastra memory storage backed by OliviaDB",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OliviaDB/oliviadb-js.git",
+    "directory": "adapters/mastra"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p .",
+    "test": "node --test --test-force-exit test/*.test.ts"
+  },
+  "dependencies": {
+    "@olivia-db/client": "0.1.0",
+    "@mastra/core": "1.86.0",
+    "@mastra/memory": "1.41.3"
+  }
+}

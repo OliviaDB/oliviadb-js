@@ -1,0 +1,37 @@
+# Contributing to OliviaDB for JavaScript and TypeScript
+
+## Build and test
+
+```sh
+./check.sh     # npm ci, build, tsc, ESLint, Prettier, the client's and the adapters' tests against a live server, package contents
+```
+
+The packages are npm workspaces (`oliviadb-client`, `adapters/*`); Node 22.18 or later
+(the tests run `.ts` files directly). Single steps:
+
+```sh
+npm ci
+npm run build --workspaces          # dist/ (the adapters type-check against the client's declarations)
+npm run typecheck --workspaces
+npx eslint . && npx prettier --check .
+npm test --workspaces               # needs a server, below
+```
+
+The tests need an OliviaDB server: `tools/test-server.sh` starts one from a Docker image
+(`OLIVIADB_IMAGE`), a core checkout (`OLIVIADB_CORE`), or uses yours
+(`OLIVIADB_SERVER_URL` with `OLIVIADB_API_KEY` and `OLIVIADB_ADMIN_KEY`). CI adds the tests
+on Node 22, typos, the workflow linters and the sign-off check.
+
+## What a change needs
+
+* A test that fails before it and passes after it; tests wait for observable state, never
+  for a fixed time.
+* Expected behaviour from the network API's specification (`oliviadb-spec`,
+  `oliviadb-api.openapi.json`), the live server, and the framework's own documentation and
+  test utilities, never from what the adapter printed.
+* `CHANGELOG.md` updated under "Unreleased" for a user-visible change.
+* Signed-off commits (`git commit -s`); pull request titles follow Conventional Commits.
+  Contributions are under Apache-2.0 (`LICENSE`).
+
+Report security issues as [`SECURITY.md`](SECURITY.md) says. Everyone taking part follows
+the [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md).

@@ -1,0 +1,30 @@
+{
+  "name": "oliviadb-js",
+  "private": true,
+  "description": "OliviaDB for JavaScript and TypeScript: the client and the framework adapters (npm workspaces)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "workspaces": [
+    "oliviadb-client",
+    "adapters/ai-sdk",
+    "adapters/mastra"
+  ],
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "typecheck": "npm run typecheck --workspaces",
+    "test": "npm test --workspaces"
+  },
+  "devDependencies": {
+    "@eslint/js": "10.0.1",
+    "@types/node": "^22.20.7",
+    "eslint": "10.16.0",
+    "prettier": "3.10.1",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.74.0"
+  }
+}

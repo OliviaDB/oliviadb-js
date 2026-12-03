@@ -1,0 +1,160 @@
+// SPDX-License-Identifier: Apache-2.0
+/**
+ * Mastra memory storage on OliviaDB (the `MemoryStorage` domain of @mastra/core 1.86.0).
+ *
+ * The thread, message and resource semantics are Mastra's own: this class extends Mastra's
+ * `InMemoryMemory` domain and keeps its three tables (threads, messages, resources) in OliviaDB
+ * agent state, one document per row. Each operation loads the tables from OliviaDB, runs Mastra's
+ * code, and writes the rows it changed back with compare-and-set on their versions, so
+ * several processes share one memory and a concurrent change is reported, not lost
+ * (`OliviaDbConflictError`, retry the call). Observational memory and run fencing are not kept
+ * in OliviaDB and are reported as unsupported.
+ *
+ *   const storage = new MastraCompositeStore({ id: "oliviadb", domains: { memory: new OliviaDBMemoryStorage(client) } });
+ *   const memory = new Memory({ storage });
+ */
+import { AsyncLocalStorage } from "node:async_hooks";
+import { OliviaDbClient, OliviaDbError } from "@olivia-db/client";
+import { InMemoryDB, InMemoryMemory } from "@mastra/core/storage";
+
+const TABLES = ["threads", "messages", "resources"] as const;
+type Table = (typeof TABLES)[number];
+type Row = Record<string, unknown>;
+const DATE_FIELDS = ["createdAt", "updatedAt"];
+
+const METHODS = [
+  "getThreadById",
+  "saveThread",
+  "updateThread",
+  "patchThread",
+  "updateThreadMetadata",
+  "deleteThread",
+  "listMessages",
+  "listMessagesByResourceId",
+  "listMessagesById",
+  "saveMessages",
+  "updateMessages",
+  "deleteMessages",
+  "listThreads",
+  "copyThread",
+  "cloneThread",
+  "updateThreadResourceId",
+  "getResourceById",
+  "saveResource",
+  "updateResource",
+  "mergeResourceWorkingMemory",
+  "dangerouslyClearAll",
+];
+
+export class OliviaDbConflictError extends Error {}
+
+export class OliviaDBMemoryStorage extends InMemoryMemory {
+  private readonly client: OliviaDbClient;
+  private readonly root: string[];
+  private readonly seen = new Map<string, { json: string; version: number }>();
+  private queue: Promise<unknown> = Promise.resolve();
+  /** Set while an operation runs: Mastra's methods call each other (patchThread calls
+   * updateThread), and a nested call runs inside the outer one's load and write. */
+  private readonly inside = new AsyncLocalStorage<boolean>();
+
+  constructor(client: OliviaDbClient, root: string[] = ["mastra", "memory"]) {
+    super({ db: new InMemoryDB() });
+    // This storage keeps no observational memory. MemoryStorage (the base class) types the
+    // flags as boolean, InMemoryMemory narrows them to `true`; they are set over its fields.
+    Object.defineProperties(this, {
+      supportsObservationalMemory: { value: false },
+      supportsObservationalMemoryHistorySearch: { value: false },
+    });
+    this.client = client;
+    this.root = root;
+    const self = this as unknown as Record<string, unknown>;
+    for (const name of METHODS) {
+      const found = self[name];
+      if (typeof found !== "function") continue;
+      const orig = found as (...args: unknown[]) => Promise<unknown>;
+      self[name] = (...args: unknown[]) => {
+        if (this.inside.getStore()) return orig.apply(this, args);
+        return this.serial(() =>
+          this.inside.run(true, async () => {
+            await this.load();
+            try {
+              return await orig.apply(this, args);
+            } finally {
+              await this.persist();
+            }
+          }),
+        );
+      };
+    }
+  }
+
+  override supportsRunFencing(): boolean {
+    return false;
+  }
+
+  /** One operation at a time per storage object (Mastra's code mutates the tables). */
+  private serial<T>(f: () => Promise<T>): Promise<T> {
+    const r = this.queue.then(f, f);
+    this.queue = r.catch(() => undefined);
+    return r;
+  }
+
+  /** The table of InMemoryMemory's database (its `db` field) that holds `t`'s rows. */
+  private map(t: Table): Map<string, Row> {
+    return (this as unknown as { db: Record<Table, Map<string, Row>> }).db[t];
+  }
+
+  private async load(): Promise<void> {
+    this.seen.clear();
+    for (const t of TABLES) {
+      const m = this.map(t);
+      m.clear();
+      let after: string | undefined;
+      for (;;) {
+        const page = await this.client.stateList([...this.root, t], { after, limit: 500 });
+        for (const it of page) {
+          const v: Row = { ...(it.value as Row) };
+          for (const f of DATE_FIELDS) {
+            const d = v[f];
+            if (typeof d === "string") v[f] = new Date(d);
+          }
+          m.set(it.key, v);
+          this.seen.set(`${t}\u0000${it.key}`, { json: JSON.stringify(it.value), version: it.version });
+        }
+        if (page.length < 500) break;
+        after = page[page.length - 1].key;
+      }
+    }
+  }
+
+  private async persist(): Promise<void> {
+    const live = new Set<string>();
+    for (const t of TABLES) {
+      for (const [k, v] of this.map(t)) {
+        const id = `${t}\u0000${k}`;
+        live.add(id);
+        const json = JSON.stringify(v);
+        const prev = this.seen.get(id);
+        if (prev?.json === json) continue;
+        try {
+          await this.client.statePut({
+            namespace: [...this.root, t],
+            key: k,
+            value: JSON.parse(json),
+            expected_version: prev?.version ?? 0,
+            index: false,
+          });
+        } catch (e) {
+          if (e instanceof OliviaDbError && e.status === 409)
+            throw new OliviaDbConflictError(`${t} ${k} was changed by another process: retry`);
+          throw e;
+        }
+      }
+    }
+    for (const id of this.seen.keys()) {
+      if (live.has(id)) continue;
+      const [t, k] = id.split("\u0000");
+      await this.client.stateDelete([...this.root, t], k);
+    }
+  }
+}

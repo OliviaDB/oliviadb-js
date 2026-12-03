@@ -1,0 +1,37 @@
+{
+  "name": "@olivia-db/client",
+  "version": "0.1.0",
+  "description": "Client for OliviaDB's network API: agent memory and layer-1 reads, and the native protocol (Node.js)",
+  "license": "Apache-2.0",
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./native": {
+      "types": "./dist/native.d.ts",
+      "default": "./dist/native.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OliviaDB/oliviadb-js.git",
+    "directory": "oliviadb-client"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p .",
+    "test": "node --test test/*.test.ts"
+  }
+}

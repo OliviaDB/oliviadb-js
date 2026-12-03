@@ -8,6 +8,15 @@ server releases).
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-04
+
+### Added
+- A README in every package, shown on its npm page: what it is, install, an example, links.
+
+### Changed
+- npm publishes from the release workflow by trusted publishing (OIDC) with a pinned npm CLI
+  that supports it (11.21.2).
+
 ## [0.1.0] - 2026-12-03
 
 ### Added

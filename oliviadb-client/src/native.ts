@@ -1005,7 +1005,7 @@ export class NativeClient {
     const hello: number[] = [0, 1, 0, 1];
     putVarint(hello, 1);
     putLp(hello, enc.encode("client"));
-    putLp(hello, enc.encode("oliviadb-js 0.1.0"));
+    putLp(hello, enc.encode("oliviadb-js 0.1.1"));
     const auth: number[] = [];
     putLp(auth, enc.encode(scheme));
     putLp(auth, enc.encode(credential));

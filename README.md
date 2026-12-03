@@ -24,16 +24,15 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 
 ## Quick start
 
-A server from the core image, its generated API key and certificate, and the client built
-from this repository (until the first npm release):
+A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:main
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1.1
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
-git clone https://github.com/OliviaDB/oliviadb-js && cd oliviadb-js
-npm ci && npm run build --workspace @olivia-db/client
+mkdir oliviadb-quickstart && cd oliviadb-quickstart && npm init -y >/dev/null
+npm install @olivia-db/client
 cat > quickstart.mjs <<'JS'
 import { OliviaDbClient } from "@olivia-db/client";
 

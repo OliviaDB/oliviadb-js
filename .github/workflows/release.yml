@@ -88,6 +88,9 @@ jobs:
           node-version: "24"
           package-manager-cache: false
           registry-url: https://registry.npmjs.org
+      # Trusted publishing (OIDC) needs npm 11.5.1 or later; the bundled one of Node 24 may be older.
+      - name: npm with trusted publishing
+        run: npm install -g npm@11.21.2
       - name: Publish, the client first (the adapters depend on it)
         run: |
           npm ci --no-audit --no-fund

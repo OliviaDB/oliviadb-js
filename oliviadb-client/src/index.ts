@@ -10,6 +10,11 @@
  *
  * Arguments and results are those of the MCP tools of the same name; failures throw
  * OliviaDbError (an RFC 9457 problem document), retried when the server says retryable.
+ *
+ * Concurrency and lifecycle: create one client per process and share it; any number of requests
+ * may be in flight at once. Nothing to open or close: fetch makes and keeps the connections, so
+ * the next request after a server restart connects again, and with several nodes a refused
+ * connection or a retryable 503 moves the client to the primary (failover). Do not pool clients.
  */
 
 export type Json = Record<string, unknown>;

@@ -18,6 +18,15 @@
  * `Rows.toJson` gives a result as the HTTP API's JSON answer (for debugging and the contract
  * tests, which compare the two). Failures reject with OliviaDbError (an error frame: the HTTP
  * status and problem document) or NativeProtocolError.
+ *
+ * Concurrency and lifecycle: one `NativeClient` is one connection that carries many requests at
+ * once. Start any number of requests without awaiting the previous one (`Promise.all`): each
+ * travels on its own stream and resolves with its own answer. Create one per process (per
+ * server) and share it; do not open one per request and do not pool it. It belongs to the
+ * thread that created it: each worker thread (`node:worker_threads`) connects its own. A quiet
+ * connection sends PING every 60 s (`keepalive`). `close()` when the application stops: an open
+ * connection keeps the Node.js process running. A connection that ended (server restart,
+ * failover, network) is not reconnected: requests reject and `closed` is true; connect again.
  */
 import * as net from "node:net";
 import * as tls from "node:tls";
@@ -40,7 +49,13 @@ const OP = {
   END: 0x16,
   UNDESCRIBE: 0x17,
   CANCEL: 0x20,
+  PING: 0x21,
 } as const;
+
+/** How often a quiet connection is kept open with a PING by default, in milliseconds: the server
+ *  closes a connection with no frame in either direction for `idle_timeout` (300 s by default;
+ *  spec native-protocol.md section 3, "Clients send PING to keep a quiet connection open"). */
+export const KEEPALIVE_MS = 60_000;
 
 /** A frame the server sent that this client cannot read (a protocol error). */
 export class NativeProtocolError extends Error {}
@@ -929,6 +944,7 @@ export class NativeClient {
   private buf = new Uint8Array(0);
   private closedWhy: string | undefined;
   private handshake: Queue<[number, Uint8Array]> | undefined = new Queue();
+  private pinger: ReturnType<typeof setInterval> | undefined;
 
   private readonly sock: net.Socket;
 
@@ -938,6 +954,28 @@ export class NativeClient {
     sock.on("data", (d: Buffer) => this.onData(d));
     sock.on("error", (e) => this.onClose(e.message));
     sock.on("close", () => this.onClose("the server closed the connection"));
+  }
+
+  /** Whether the connection has ended: no request on it can succeed any more. */
+  get closed(): boolean {
+    return this.closedWhy !== undefined;
+  }
+
+  /** The keep-alive interval in milliseconds: a PING every `ms` (`null` or 0: never). The default,
+   *  `KEEPALIVE_MS`, suits the server's default `idle_timeout` of 300 s; set a shorter one for a
+   *  server whose `idle_timeout_ms` is below 60 s. The timer does not keep the process running. */
+  keepalive(ms: number | null): this {
+    if (this.pinger !== undefined) clearInterval(this.pinger);
+    this.pinger = undefined;
+    if (ms && this.closedWhy === undefined) {
+      const ping: number[] = [];
+      putLp(ping, new Uint8Array());
+      this.pinger = setInterval(() => {
+        if (this.closedWhy === undefined) this.sock.write(frame(OP.PING, 0, ping));
+      }, ms);
+      this.pinger.unref?.();
+    }
+    return this;
   }
 
   /** Connects over plain TCP (the server serves plain text on loopback only, unless configured
@@ -1038,6 +1076,7 @@ export class NativeClient {
       }
     }
     c.handshake = undefined;
+    c.keepalive(KEEPALIVE_MS);
     return c;
   }
 
@@ -1094,6 +1133,8 @@ export class NativeClient {
   private onClose(why: string): void {
     if (this.closedWhy !== undefined) return;
     this.closedWhy = why;
+    if (this.pinger !== undefined) clearInterval(this.pinger);
+    this.pinger = undefined;
     this.handshake?.push([-1, enc.encode(why)]);
     for (const q of this.streams.values()) q.push({ closed: why });
   }
@@ -1224,7 +1265,9 @@ export class NativeClient {
     return this.layouts.get(id);
   }
 
+  /** Closes the connection: requests in flight and later ones reject ("closed by the client"). */
   close(): void {
+    this.onClose("closed by the client");
     this.sock.destroy();
   }
 }

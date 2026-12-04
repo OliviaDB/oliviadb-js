@@ -9,6 +9,20 @@ server releases).
 ## [Unreleased]
 
 ### Added
+- `NativeClient.keepalive(ms)` and `closed`: a quiet connection sends PING every 60 s
+  (`KEEPALIVE_MS`), as spec `native-protocol.md` section 3 asks of clients, so that the
+  server's `idle_timeout` (300 s by default) does not close a shared connection; the timer does
+  not keep the process running.
+- Concurrency and lifecycle of every object, in the README and the module documentation;
+  tests with many transactions and reads in flight at once on one `NativeClient`, one
+  `OliviaDbClient` and a `Db` over each.
+- The client's test files run one after another (`--test-concurrency=1`): the comparison of a
+  native tree read with the HTTP one failed when the concurrency test's writers committed
+  between the two reads (the answers' `version` differed).
+
+### Fixed
+- `NativeClient.close()` rejected the requests in flight with "the server closed the
+  connection"; they now say "closed by the client".
 - Tests: a transaction over two records (two shelves, all or none) through the native
   client's `txn`, which the typed `Db.txn` sends, against a live server whose test profile now
   says `txn scope cross max 4 records` (spec `schema.md` 6.2); the runtime needed no change.

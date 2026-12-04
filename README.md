@@ -67,6 +67,23 @@ for (const n of rows.nodes()) console.log(n.desc.typeName, n.str(n.desc.field("l
 db.close();
 ```
 
+## Concurrency and lifecycle
+
+JavaScript runs your code on one thread; "concurrent" here means many requests in flight at
+once (`Promise.all`, or several handlers of a server awaiting at the same time).
+
+| Object | Shared? | How many | Closing, reconnecting |
+|---|---|---|---|
+| `OliviaDbClient` (HTTP) | yes: every request in flight uses it at once | one per process | nothing to close (fetch keeps its connections); the next request after a server restart connects again; with several nodes it fails over |
+| `NativeClient` | yes: each request travels on its own stream and resolves with its own answer | one per process (per server); one per worker thread (`node:worker_threads`): it cannot cross threads | `close()` when the application stops (an open connection keeps Node.js running); a PING every 60 s keeps it open through quiet periods (`keepalive(ms)`); one that ended is not reconnected: requests reject, `closed` is true, connect again |
+| `Db` (typed) | yes | one per process, over one of the two clients | its client's |
+| the `txn` callback's argument | no: it collects one transaction, sent when the callback returns | one per transaction | sent with the transaction |
+| `watchStream` / `changes` iterators | one consumer each | one per watch | stopping the iteration (`break`, `return()`) cancels it |
+
+Do not pool clients: fetch keeps its connections, and one native connection carries many
+requests at once. `oliviadb-client/test/concurrency.test.ts` runs transactions and reads on one
+client of each kind with many requests in flight and checks that each answer is its own.
+
 ## Typed models and queries
 
 `@olivia-db/client/dsl` is the runtime of the code `oliviadb codegen --lang ts` generates from a

@@ -990,7 +990,10 @@ function untyped(v: Json): Node {
 /** How often `txn` runs its function again after a 412. */
 export const TXN_RETRIES = 3;
 
-/** A typed database over HTTP (OliviaDbClient) or the native protocol (NativeClient). */
+/** A typed database over HTTP (OliviaDbClient) or the native protocol (NativeClient). Create one
+ *  per process over a shared client and use it from every request handler: requests in flight at
+ *  once each get their own answer. The argument of a `txn` callback collects one transaction and
+ *  is sent when the callback returns: use it only inside the callback. */
 export class Db {
   private readonly conn: Conn;
   constructor(client: OliviaDbClient | NativeConn) {

@@ -211,6 +211,15 @@ export class OliviaDbClient {
     return (t ? JSON.parse(t) : {}) as T;
   }
 
+  /**
+   * Any route of the network API: `path` from `/v1`, with its query, already encoded. The
+   * answer's JSON; a failure throws OliviaDbError after the client's retries and failover.
+   * The typed models and queries (`@olivia-db/client/dsl`) send their requests through it.
+   */
+  request<T = Json>(method: string, path: string, body?: object): Promise<T> {
+    return this.json<T>(method, path, body);
+  }
+
   remember(a: RememberArgs): Promise<Json> {
     return this.json("POST", "/v1/memory/remember", a);
   }

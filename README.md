@@ -27,7 +27,7 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1.1
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.1.2
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
@@ -65,6 +65,25 @@ const db = await NativeClient.connectTls("localhost", 7655, "token", apiKey, { c
 const rows = await db.get("Shelf/s1", { tree: "true" });
 for (const n of rows.nodes()) console.log(n.desc.typeName, n.str(n.desc.field("label")!));
 db.close();
+```
+
+## Typed models and queries
+
+`@olivia-db/client/dsl` is the runtime of the code `oliviadb codegen --lang ts` generates from a
+schema (the specification's `sdk-dsl.md`): the schema's types as interfaces, paths built from
+keys, and operations that take them, over HTTP or the native protocol. An operation the
+profile does not grant does not type-check.
+
+```ts
+import { OliviaDbClient } from "@olivia-db/client";
+import { Customer, Db, Decimal, Index } from "./bank.ts"; // oliviadb codegen bank.olv --lang ts --out .
+const db = new Db(new OliviaDbClient({ baseUrl, apiKey })); // or a NativeClient
+const c = await db.get(Customer.key("42"), { tree: true });
+await db.txn((t) => {
+  t.update(Customer.key("42").account("1001"), { add: { balance: Decimal.parse("-10.00") } });
+  t.update(Customer.key("42").account("1002"), { add: { balance: Decimal.parse("10.00") } });
+});
+const owner = await db.lookup(Index.cardByPan("5500000000000004")); // Customer | undefined
 ```
 
 ## What is here

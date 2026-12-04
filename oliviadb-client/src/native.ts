@@ -204,6 +204,9 @@ export interface Field {
   shown: number;
   /** A variant case's discriminator and values, when the field belongs to one. */
   caseOf?: { disc: number; values: string[] };
+  /** The type as the descriptor writes it (`string(80)`, `decimal(18,2)`, the canonical JSON
+   *  of an enum or a reference). */
+  typeText?: string;
 }
 
 export interface KeyPart {
@@ -265,10 +268,14 @@ export class Desc {
 }
 
 function readField(r: Rd): Field {
+  const number = r.varint();
+  const name = r.str();
+  const typeText = r.str();
   return {
-    number: r.varint(),
-    name: r.str(),
-    type: parseType(r.str()),
+    number,
+    name,
+    typeText,
+    type: parseType(typeText),
     tail: r.u8() === 1,
     offset: r.varint(),
     length: r.varint(),
@@ -915,6 +922,10 @@ export class NativeClient {
   private streams = new Map<number, Queue<Received>>();
   private nextStream = 3;
   private descs: Descs = new Map();
+  /** The fields of every writer layout a descriptor of this connection described, by layout
+   *  id: [number, name, type text] each (typed code reads a node of an older layout by them;
+   *  never dropped, a few hundred bytes per layout). */
+  private layouts = new Map<string, Array<[number, string, string]>>();
   private buf = new Uint8Array(0);
   private closedWhy: string | undefined;
   private handshake: Queue<[number, Uint8Array]> | undefined = new Queue();
@@ -1005,7 +1016,7 @@ export class NativeClient {
     const hello: number[] = [0, 1, 0, 1];
     putVarint(hello, 1);
     putLp(hello, enc.encode("client"));
-    putLp(hello, enc.encode("oliviadb-js 0.1.1"));
+    putLp(hello, enc.encode("oliviadb-js 0.1.2"));
     const auth: number[] = [];
     putLp(auth, enc.encode(scheme));
     putLp(auth, enc.encode(credential));
@@ -1063,6 +1074,11 @@ export class NativeClient {
     }
     if (op === OP.DESCRIBE) {
       const [id, d] = describe(body);
+      if (!this.layouts.has(d.layout))
+        this.layouts.set(
+          d.layout,
+          d.fields.map((f): [number, string, string] => [f.number, f.name, f.typeText ?? ""]),
+        );
       const m = new Map(this.descs);
       m.set(id, d);
       this.descs = m;
@@ -1200,6 +1216,12 @@ export class NativeClient {
       if (this.closedWhy === undefined) this.sock.write(frame(OP.CANCEL, 0, c));
       this.streams.delete(s);
     }
+  }
+
+  /** The fields of a writer layout a descriptor of this connection described: [number, name,
+   *  type text] each, the fixed, variant-case and tail fields (spec native-protocol.md 5). */
+  layoutFields(id: string): ReadonlyArray<readonly [number, string, string]> | undefined {
+    return this.layouts.get(id);
   }
 
   close(): void {

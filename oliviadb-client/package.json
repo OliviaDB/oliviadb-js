@@ -38,5 +38,8 @@
     "prepack": "npm run build",
     "typecheck": "tsc -p .",
     "test": "node --test --test-concurrency=1 test/*.test.ts"
+  },
+  "devDependencies": {
+    "fast-check": "4.11.0"
   }
 }

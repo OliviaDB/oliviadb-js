@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# Fuzzing on a schedule: the property-based fuzz test of the native protocol's decoders
+# (oliviadb-client/test/fuzz.test.ts, fast-check) with many more runs than a pull request's
+# check makes. A failure prints the counterexample; after the fix it becomes a directed test
+# in the same file.
+name: fuzz
+on:
+  schedule:
+    - cron: "47 4 * * *"
+  workflow_dispatch:
+    inputs:
+      runs:
+        description: Runs per property
+        default: "2000000"
+permissions:
+  contents: read
+jobs:
+  fuzz:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: npm ci --no-audit --no-fund
+      - name: fast-check, the decoders
+        working-directory: oliviadb-client
+        env:
+          FAST_CHECK_RUNS: ${{ inputs.runs || '2000000' }}
+        run: node --test test/fuzz.test.ts

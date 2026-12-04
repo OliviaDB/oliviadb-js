@@ -17,6 +17,8 @@
  * connection or a retryable 503 moves the client to the primary (failover). Do not pool clients.
  */
 
+import { trimEndChar } from "./text.ts";
+
 export type Json = Record<string, unknown>;
 
 /**
@@ -134,7 +136,7 @@ export class OliviaDbClient {
 
   constructor(o: ClientOptions) {
     if ((o.token === undefined) === (o.apiKey === undefined)) throw new Error("give either token or apiKey");
-    this.bases = (Array.isArray(o.baseUrl) ? o.baseUrl : [o.baseUrl]).map((u) => u.replace(/\/+$/, ""));
+    this.bases = (Array.isArray(o.baseUrl) ? o.baseUrl : [o.baseUrl]).map((u) => trimEndChar(u, "/"));
     if (this.bases.length === 0) throw new Error("no base URL");
     this.auth = o.token !== undefined ? `Bearer ${o.token}` : `Token ${o.apiKey}`;
     this.retries = o.retries ?? 3;
@@ -153,7 +155,7 @@ export class OliviaDbClient {
   }
 
   private next(primary: string | null): void {
-    const p = primary?.replace(/\/+$/, "");
+    const p = primary == null ? primary : trimEndChar(primary, "/");
     const i = p ? this.bases.indexOf(p) : -1;
     this.cur = i >= 0 ? i : (this.cur + 1) % this.bases.length;
   }

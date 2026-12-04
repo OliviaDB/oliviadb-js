@@ -32,6 +32,7 @@ import * as net from "node:net";
 import * as tls from "node:tls";
 import { readFileSync } from "node:fs";
 import { OliviaDbError, type Json } from "./index.ts";
+import { trimEndChar } from "./text.ts";
 
 const HEADER = 10;
 const MORE = 0x02;
@@ -424,7 +425,7 @@ function intJson(v: bigint): number | string {
 export type KeyValue = bigint | number | boolean | Uint8Array | string;
 
 function stripPad(s: string): string {
-  return s.replace(/ +$/, "");
+  return trimEndChar(s, " ");
 }
 
 // ---- nodes ----
@@ -798,6 +799,9 @@ export function trimmed(desc: Desc, data: Uint8Array): Array<[number, number, nu
   let p = 0;
   let end = 0;
   for (const [off, n] of desc.strs) {
+    // The descriptor's fixed strings are in offset order and do not overlap (spec section 6.3);
+    // one that starts before the previous one ends cannot be restored.
+    if (off < end) throw bad("fixed strings that overlap");
     p += off - end;
     let k = 0;
     for (let i = 0; ; i++) {
@@ -872,6 +876,12 @@ export class Rows {
       (ch[tn] ??= []).push(done);
     };
     for (const n of this.nodes()) {
+      // A node's parent is the nearest earlier node with depth one less (spec
+      // native-protocol.md section 6): a deeper jump has no parent, a malformed body.
+      if (n.depth > paths.length)
+        throw new NativeProtocolError(
+          `a node at depth ${n.depth} without a parent at depth ${n.depth - 1} (protocol error P01)`,
+        );
       const parent = n.depth === 0 ? (n.parent ?? this.base) : paths[n.depth - 1];
       const v = n.toJson(parent, true);
       paths.length = n.depth;
@@ -893,6 +903,74 @@ export class Rows {
 // ---- the connection ----
 
 type Received = { op: number; flags: number; body: Uint8Array; descs: Descs } | { closed: string };
+
+/**
+ * One fuzz input for the decoders of what a server sends (the property test
+ * test/fuzz.test.ts drives it with fast-check): a sequence of `[kind][length: u16 big-endian][body]`.
+ * An even kind is a DESCRIBE body (its layout is kept, as a connection keeps it); an odd kind
+ * is a ROWS body, decoded with the layouts described so far: every entry, every node's fields,
+ * key parts and JSON. A malformed body raises {@link NativeProtocolError}, which this
+ * swallows; any other exception (a TypeError, a RangeError) is a decoder bug and propagates.
+ * Returns how many nodes decoded.
+ * @internal
+ */
+export function fuzzFrames(data: Uint8Array): number {
+  const descs = new Map<number, Desc>();
+  let at = 0;
+  let nodes = 0;
+  const expected = (e: unknown) => {
+    if (!(e instanceof NativeProtocolError)) throw e;
+  };
+  while (data.length - at >= 3) {
+    const kind = data[at];
+    const n = Math.min((data[at + 1] << 8) | data[at + 2], data.length - at - 3);
+    const body = data.subarray(at + 3, at + 3 + n);
+    at += 3 + n;
+    if (kind % 2 === 0) {
+      try {
+        const [id, d] = describe(body);
+        if (descs.size < 64) descs.set(id, d);
+      } catch (e) {
+        expected(e);
+      }
+      continue;
+    }
+    const rows = new Rows();
+    rows.frames.push([body, new Map(descs)]);
+    try {
+      for (const e of rows.entries()) {
+        if (!("node" in e)) continue;
+        const node = e.node;
+        nodes++;
+        node.toJson("", true);
+        node.keyParts();
+        node.segment();
+        node.ordinal();
+        for (const f of node.desc.fields) {
+          node.str(f);
+          node.int(f);
+          node.decimal(f);
+          node.timestamp(f);
+          node.date(f);
+          node.json(f);
+        }
+      }
+    } catch (e) {
+      expected(e);
+    }
+    for (const listing of [false, true]) {
+      try {
+        rows.toJson(listing);
+      } catch (e) {
+        expected(e);
+      }
+    }
+  }
+  return nodes;
+}
+
+/** The DESCRIBE body decoder, for the decoder tests. @internal */
+export { describe as decodeDescribe };
 
 class Queue<T> {
   private items: T[] = [];

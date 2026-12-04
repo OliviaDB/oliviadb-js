@@ -85,12 +85,18 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: "24"
+          # Trusted publishing (OIDC) needs npm 11.5.1 or later: Node 24.14.1 bundles npm
+          # 11.11.0, so no npm is installed on the side (nothing outside the lockfile).
+          node-version: "24.14.1"
           package-manager-cache: false
           registry-url: https://registry.npmjs.org
-      # Trusted publishing (OIDC) needs npm 11.5.1 or later; the bundled one of Node 24 may be older.
-      - name: npm with trusted publishing
-        run: npm install -g npm@11.21.2
+      - name: npm supports trusted publishing
+        run: |
+          v=$(npm --version)
+          if [ "$(printf '%s\n' 11.5.1 "$v" | sort -V | head -1)" != 11.5.1 ]; then
+            echo "npm $v is older than 11.5.1, which trusted publishing needs" >&2
+            exit 1
+          fi
       - name: Publish, the client first (the adapters depend on it)
         run: |
           npm ci --no-audit --no-fund

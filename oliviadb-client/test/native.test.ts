@@ -171,6 +171,39 @@ test("rows are the HTTP answer and fields read without JSON", { skip }, async ()
   }
 });
 
+// spec/schema.md 6.2: under txn scope cross (profile sdk of tools/sdk.olv) one txn writes two
+// shelves, all or none; the typed layer's Db.txn sends exactly this.
+test("one transaction writes two records", { skip }, async () => {
+  const [host, port] = addr!.split(":");
+  const n = await connect(host, port);
+  try {
+    const [a, b] = [`Shelf/x${process.pid}`, `Shelf/y${process.pid}`];
+    for (const s of [a, b]) await http("POST", `/v1/aggregates/${s}`, { fields: { label: "Cross", count: 1 } });
+    const [st] = await n.txn({
+      ops: [
+        { op: "update", path: a, add: { count: -1 } },
+        { op: "update", path: b, add: { count: 1 } },
+      ],
+    });
+    assert.equal(st, 200);
+    const count = async (s: string) => ((await http("GET", `/v1/aggregates/${s}`)).fields as { count: number }).count;
+    assert.deepEqual([await count(a), await count(b)], [0, 2]);
+    // The second shelf has no such book (404): the first shelf is not changed either.
+    await assert.rejects(
+      n.txn({
+        ops: [
+          { op: "update", path: a, add: { count: 5 } },
+          { op: "update", path: `${b}/Book/0000000000000`, fields: { price: "1" } },
+        ],
+      }),
+      (e: unknown) => e instanceof OliviaDbError && e.status === 404,
+    );
+    assert.equal(await count(a), 0);
+  } finally {
+    n.close();
+  }
+});
+
 // Spec native-protocol.md section 6.3: fixed strings arrive trimmed; the rest follows them.
 test("trimmed fixed strings read as their text", () => {
   const f = (number: number, t: string, tail: boolean, offset: number, length: number, shown: number): Field => ({

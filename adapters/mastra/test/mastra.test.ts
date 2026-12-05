@@ -99,3 +99,21 @@ test("storage domain: includes with context, resources, conflicts", { skip }, as
   await assert.rejects(a.updateThread({ id: "t1", title: "mine" }), OliviaDbConflictError);
   assert.equal((await s.getThreadById({ threadId: "t1" }))?.title, "changed elsewhere");
 });
+
+test("more rows than a page of the server, read back by a new instance", { skip }, async () => {
+  // 2,500 messages: more than a page of the server holds (1000, spec server-limits.md 9).
+  const root = ["mastra-many", randomUUID()];
+  const s = new OliviaDBMemoryStorage(client(), root);
+  const now = new Date();
+  await s.saveThread({
+    thread: { id: "t1", resourceId: "u1", title: "a", createdAt: now, updatedAt: now, metadata: {} },
+  });
+  const base = Date.now() - 100_000;
+  const ids = Array.from({ length: 2500 }, (_, i) => `m${String(i).padStart(4, "0")}`);
+  await s.saveMessages({ messages: ids.map((id, i) => text(id, "t1", "u1", "user", id, base + i)) });
+  const r = await new OliviaDBMemoryStorage(client(), root).listMessages({ threadId: "t1", perPage: false });
+  assert.deepEqual(
+    r.messages.map((m: any) => m.id),
+    ids,
+  );
+});

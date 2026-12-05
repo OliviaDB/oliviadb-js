@@ -86,6 +86,37 @@ export interface StateItem {
   score?: number;
 }
 
+/** One page of a state listing: `next` is the cursor of the following page, `null` on the last. */
+export interface StatePage<T> {
+  items: T[];
+  next: string | null;
+}
+
+/**
+ * The items of every page, passing each page's `next` as `after` to `fetch`. A full page
+ * without `next` comes from a server that does not page with cursors: refused, since the
+ * rest could not be read (spec server-limits.md 9).
+ */
+async function* follow<T>(
+  fetch: (after: string | undefined) => Promise<{ items: T[]; next?: string | null }>,
+  page: number,
+): AsyncGenerator<T> {
+  let after: string | undefined;
+  for (;;) {
+    const r = await fetch(after);
+    yield* r.items;
+    if (r.next === undefined) {
+      if (r.items.length < page) return;
+      throw new OliviaDbError(0, {
+        type: "unsupported",
+        detail: "the server answered a full page without next: it does not page with cursors (spec server-limits.md 9)",
+      });
+    }
+    if (r.next === null) return;
+    after = r.next;
+  }
+}
+
 export interface WatchEvent {
   id: string;
   data: Json;
@@ -316,22 +347,124 @@ export class OliviaDbClient {
       await this.json<{ deleted: number }>("POST", "/v1/state/delete", { namespace, key, prefix: prefix || undefined })
     ).deleted;
   }
+  /** One page of a namespace's documents; `after` is the previous page's `next` (or a key). */
   async stateList(
     namespace: string[],
     o: { after?: string; limit?: number; reverse?: boolean } = {},
   ): Promise<StateItem[]> {
-    return (await this.json<{ items: StateItem[] }>("POST", "/v1/state/list", { namespace, ...o })).items;
+    return (await this.stateListPage(namespace, o)).items;
+  }
+  async stateListPage(
+    namespace: string[],
+    o: { after?: string; limit?: number; reverse?: boolean } = {},
+  ): Promise<StatePage<StateItem>> {
+    const r = await this.json<{ items: StateItem[]; next?: string | null }>("POST", "/v1/state/list", {
+      namespace,
+      ...o,
+    });
+    return { items: r.items, next: r.next ?? null };
+  }
+  /** Every document of a namespace, `page` at a time (1 to 1000), following the server's cursors. */
+  iterStateList(namespace: string[], o: { reverse?: boolean; page?: number } = {}): AsyncGenerator<StateItem> {
+    const page = o.page ?? 1000;
+    return follow(
+      (after) =>
+        this.json<{ items: StateItem[]; next?: string | null }>("POST", "/v1/state/list", {
+          namespace,
+          after,
+          limit: page,
+          reverse: o.reverse || undefined,
+        }),
+      page,
+    );
   }
   async stateNamespaces(
-    o: { prefix?: string[]; suffix?: string[]; max_depth?: number; limit?: number; offset?: number } = {},
+    o: {
+      prefix?: string[];
+      suffix?: string[];
+      max_depth?: number;
+      limit?: number;
+      offset?: number;
+      after?: string;
+    } = {},
   ): Promise<string[][]> {
-    return (await this.json<{ namespaces: string[][] }>("POST", "/v1/state/namespaces", o)).namespaces;
+    return (await this.stateNamespacesPage(o)).items;
+  }
+  async stateNamespacesPage(
+    o: {
+      prefix?: string[];
+      suffix?: string[];
+      max_depth?: number;
+      limit?: number;
+      offset?: number;
+      after?: string;
+    } = {},
+  ): Promise<StatePage<string[]>> {
+    const r = await this.json<{ namespaces: string[][]; next?: string | null }>("POST", "/v1/state/namespaces", o);
+    return { items: r.namespaces, next: r.next ?? null };
+  }
+  /** Every namespace under `prefix` (sorted), following the server's cursors. */
+  iterStateNamespaces(
+    o: { prefix?: string[]; suffix?: string[]; max_depth?: number; page?: number } = {},
+  ): AsyncGenerator<string[]> {
+    const { page = 1000, ...rest } = o;
+    return follow(async (after) => {
+      const r = await this.json<{ namespaces: string[][]; next?: string | null }>("POST", "/v1/state/namespaces", {
+        ...rest,
+        limit: page,
+        after,
+      });
+      return { items: r.namespaces, next: r.next };
+    }, page);
   }
   async stateSearch(
     namespace_prefix: string[],
-    o: { query?: string; vector?: number[]; filter?: Json; limit?: number; offset?: number } = {},
+    o: {
+      query?: string;
+      vector?: number[];
+      filter?: Json;
+      limit?: number;
+      offset?: number;
+      semantic?: boolean;
+      after?: string;
+    } = {},
   ): Promise<StateItem[]> {
-    return (await this.json<{ items: StateItem[] }>("POST", "/v1/state/search", { namespace_prefix, ...o })).items;
+    return (await this.stateSearchPage(namespace_prefix, o)).items;
+  }
+  async stateSearchPage(
+    namespace_prefix: string[],
+    o: {
+      query?: string;
+      vector?: number[];
+      filter?: Json;
+      limit?: number;
+      offset?: number;
+      semantic?: boolean;
+      after?: string;
+    } = {},
+  ): Promise<StatePage<StateItem>> {
+    const r = await this.json<{ items: StateItem[]; next?: string | null }>("POST", "/v1/state/search", {
+      namespace_prefix,
+      ...o,
+    });
+    return { items: r.items, next: r.next ?? null };
+  }
+  /** Every hit of a search, in its order, following the server's cursors. */
+  iterStateSearch(
+    namespace_prefix: string[],
+    o: { query?: string; vector?: number[]; filter?: Json; semantic?: boolean; page?: number } = {},
+  ): AsyncGenerator<StateItem> {
+    const { page = 1000, ...rest } = o;
+    return follow(
+      (after) =>
+        this.json<{ items: StateItem[]; next?: string | null }>("POST", "/v1/state/search", {
+          namespace_prefix,
+          ...rest,
+          limit: page,
+          after,
+        }),
+      page,
+    );
   }
 
   async watch(w: { entities?: string[]; paths?: string[] }): Promise<string> {

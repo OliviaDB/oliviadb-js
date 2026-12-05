@@ -9,6 +9,10 @@ server releases).
 ## [Unreleased]
 
 ### Added
+- Agent state read whole through the server's cursors (spec `server-limits.md` 9): `iterStateList`,
+  `iterStateNamespaces`, `iterStateSearch` (async iterators following each page's `next`) and
+  `stateListPage`, `stateNamespacesPage`, `stateSearchPage`; `stateNamespaces` and `stateSearch`
+  take `after`. The Mastra storage loads its tables through them.
 - `NativeClient.keepalive(ms)` and `closed`: a quiet connection sends PING every 60 s
   (`KEEPALIVE_MS`), as spec `native-protocol.md` section 3 asks of clients, so that the
   server's `idle_timeout` (300 s by default) does not close a shared connection; the timer does

@@ -18,6 +18,7 @@ step lint
 npx eslint .
 npx prettier --check .
 step "live server"
+python3 -m unittest tools/test_free_port.py  # the test server's port (tools/free_port.py)
 . tools/test-server.sh
 step tests
 npm test --workspaces

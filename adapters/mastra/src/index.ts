@@ -109,20 +109,15 @@ export class OliviaDBMemoryStorage extends InMemoryMemory {
     for (const t of TABLES) {
       const m = this.map(t);
       m.clear();
-      let after: string | undefined;
-      for (;;) {
-        const page = await this.client.stateList([...this.root, t], { after, limit: 500 });
-        for (const it of page) {
-          const v: Row = { ...(it.value as Row) };
-          for (const f of DATE_FIELDS) {
-            const d = v[f];
-            if (typeof d === "string") v[f] = new Date(d);
-          }
-          m.set(it.key, v);
-          this.seen.set(`${t}\u0000${it.key}`, { json: JSON.stringify(it.value), version: it.version });
+      // Every row, in pages followed by the server's cursors.
+      for await (const it of this.client.iterStateList([...this.root, t])) {
+        const v: Row = { ...(it.value as Row) };
+        for (const f of DATE_FIELDS) {
+          const d = v[f];
+          if (typeof d === "string") v[f] = new Date(d);
         }
-        if (page.length < 500) break;
-        after = page[page.length - 1].key;
+        m.set(it.key, v);
+        this.seen.set(`${t}\u0000${it.key}`, { json: JSON.stringify(it.value), version: it.version });
       }
     }
   }

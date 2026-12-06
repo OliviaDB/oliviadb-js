@@ -59,20 +59,38 @@ if [ -n "${OLIVIADB_SERVER_URL:-}" ]; then
   : "${OLIVIADB_ADMIN_KEY:=$OLIVIADB_API_KEY}"
   export OLIVIADB_SERVER_URL OLIVIADB_API_KEY OLIVIADB_ADMIN_KEY
 elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
+  # The image serves what a server built from the core serves here (docs/docker.md of the
+  # core): the schema tools/sdk.olv and the native protocol over TLS (OLIVIADB_NATIVE=1),
+  # under tenant acme and principal sdk-agent. The application key has no admin profile in
+  # the image: the operator routes (subject export and erase) take a second key, given in
+  # OLIVIADB_ADMIN_KEY.
   OLIVIADB_TEST_DIR=$(mktemp -d)
-  mkdir -p "$OLIVIADB_TEST_DIR/tls"
-  openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
-    -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
-    -keyout "$OLIVIADB_TEST_DIR/tls/server.key" -out "$OLIVIADB_TEST_DIR/tls/server.pem" 2>/dev/null
-  chmod 644 "$OLIVIADB_TEST_DIR/tls/server.key"
+  mkdir -p "$OLIVIADB_TEST_DIR/tls" "$OLIVIADB_TEST_DIR/in"
+  for _c in server wrong; do
+    openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+      -keyout "$OLIVIADB_TEST_DIR/$_c.key" -out "$OLIVIADB_TEST_DIR/$_c.pem" 2>/dev/null
+  done
+  cp "$OLIVIADB_TEST_DIR/server.pem" "$OLIVIADB_TEST_DIR/server.key" "$OLIVIADB_TEST_DIR/tls/"
+  cp tools/sdk.olv "$OLIVIADB_TEST_DIR/in/sdk.olv"
+  # The image's user reads them: world-readable files (the test's own, removed at exit).
+  chmod -R a+rX "$OLIVIADB_TEST_DIR/tls" "$OLIVIADB_TEST_DIR/in"
   _port=$(oliviadb_free_port)
-  export OLIVIADB_API_KEY=contract-key OLIVIADB_ADMIN_KEY=contract-key
-  OLIVIADB_TEST_CONTAINER=$(docker run -d --rm -p "127.0.0.1:$_port:8443" -e OLIVIADB_API_KEY=contract-key -e OLIVIADB_DEMO_CUSTOMERS=10 -e OLIVIADB_DEMO_DAYS=2 \
-    -v "$OLIVIADB_TEST_DIR/tls:/data/tls" "$OLIVIADB_IMAGE")
+  _nport=$(oliviadb_free_port)
+  export OLIVIADB_API_KEY=contract-key OLIVIADB_ADMIN_KEY=contract-admin-key
+  OLIVIADB_TEST_CONTAINER=$(docker run -d -p "127.0.0.1:$_port:8443" -p "127.0.0.1:$_nport:7655" \
+    -e OLIVIADB_API_KEY=contract-key -e OLIVIADB_ADMIN_KEY=contract-admin-key \
+    -e OLIVIADB_TENANT=acme -e OLIVIADB_PRINCIPAL=sdk-agent \
+    -e OLIVIADB_DEMO_CUSTOMERS=10 -e OLIVIADB_DEMO_DAYS=2 \
+    -e OLIVIADB_SCHEMA=in/sdk.olv -e OLIVIADB_NATIVE=1 \
+    -v "$OLIVIADB_TEST_DIR/tls:/data/tls" -v "$OLIVIADB_TEST_DIR/in:/data/in:ro" "$OLIVIADB_IMAGE")
   export OLIVIADB_SERVER_URL="https://localhost:$_port"
-  oliviadb_trust "$OLIVIADB_TEST_DIR/tls/server.pem"
+  export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
+  export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/server.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/wrong.pem"
+  export OLIVIADB_WRONG_KEY_FILE="$OLIVIADB_TEST_DIR/wrong.key"
+  oliviadb_trust "$OLIVIADB_CA_FILE"
   trap '_rc=$?; docker rm -f "$OLIVIADB_TEST_CONTAINER" >/dev/null 2>&1; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
-  oliviadb_wait "$OLIVIADB_SERVER_URL" --cacert "$OLIVIADB_TEST_DIR/tls/server.pem" || { docker logs "$OLIVIADB_TEST_CONTAINER" >&2; exit 1; }
+  oliviadb_wait "$OLIVIADB_SERVER_URL" --cacert "$OLIVIADB_CA_FILE" || { docker logs "$OLIVIADB_TEST_CONTAINER" >&2; exit 1; }
 else
   OLIVIADB_CORE=${OLIVIADB_CORE:-../oliviadb}
   OLIVIADB_TARGET=${OLIVIADB_TARGET:-$OLIVIADB_CORE/target}

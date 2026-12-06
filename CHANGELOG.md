@@ -8,28 +8,43 @@ server releases).
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-06
+
 ### Added
-- Agent state read whole through the server's cursors (spec `server-limits.md` 9): `iterStateList`,
-  `iterStateNamespaces`, `iterStateSearch` (async iterators following each page's `next`) and
-  `stateListPage`, `stateNamespacesPage`, `stateSearchPage`; `stateNamespaces` and `stateSearch`
-  take `after`. The Mastra storage loads its tables through them.
+- Agent state read whole through the server's cursors (spec `server-limits.md` 9):
+  `iterStateList`, `iterStateNamespaces`, `iterStateSearch` (async iterators following each
+  page's `next`) and `stateListPage`, `stateNamespacesPage`, `stateSearchPage`;
+  `stateNamespaces` and `stateSearch` take `after`. A full page without `next` is refused as a
+  server without cursors. The Mastra storage loads its tables through them, so any number of
+  messages read back.
 - `NativeClient.keepalive(ms)` and `closed`: a quiet connection sends PING every 60 s
   (`KEEPALIVE_MS`), as spec `native-protocol.md` section 3 asks of clients, so that the
   server's `idle_timeout` (300 s by default) does not close a shared connection; the timer does
   not keep the process running.
-- Concurrency and lifecycle of every object, in the README and the module documentation;
-  tests with many transactions and reads in flight at once on one `NativeClient`, one
-  `OliviaDbClient` and a `Db` over each.
+- Concurrency and lifecycle of every object (`OliviaDbClient`, `NativeClient`, `Db`, the `txn`
+  callback's argument, change streams): what is shared and how, how many instances, closing and
+  reconnecting, in the README and the module documentation.
+
+### Changed
 - The client's test files run one after another (`--test-concurrency=1`): the comparison of a
-  native tree read with the HTTP one failed when the concurrency test's writers committed
-  between the two reads (the answers' `version` differed).
+  native tree read with the HTTP one failed when another test's writers committed between the
+  two reads.
+- This release works with OliviaDB server 0.2.0; the adapters depend on `@olivia-db/client`
+  0.2.0.
 
 ### Fixed
 - `NativeClient.close()` rejected the requests in flight with "the server closed the
   connection"; they now say "closed by the client".
-- Tests: a transaction over two records (two shelves, all or none) through the native
-  client's `txn`, which the typed `Db.txn` sends, against a live server whose test profile now
-  says `txn scope cross max 4 records` (spec `schema.md` 6.2); the runtime needed no change.
+
+### Security
+- Base URLs are trimmed in linear time: the regular expressions that removed trailing slashes
+  and spaces were quadratic on a long run of slashes (CodeQL `js/polynomial-redos`).
+- The DESCRIBE and ROWS decoders are fuzzed with fast-check (a nightly workflow with two
+  million runs). Found and fixed: a node deeper than its parent allows and overlapping fixed
+  strings decoded to garbage; both are protocol errors now.
+- The release workflow installs no ad-hoc npm: the Node release bundles the npm that is
+  checked in a step. `SECURITY.md` names the private reporting link, response times and
+  supported versions.
 
 ## [0.1.3] - 2026-12-04
 

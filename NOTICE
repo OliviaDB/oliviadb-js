@@ -1,4 +1,6 @@
-OliviaDB JavaScript client
-Copyright 2026 The OliviaDB Authors.
+OliviaDB JavaScript client - Copyright The OliviaDB Authors.
 
 Licensed under the Apache License, Version 2.0; see LICENSE.
+
+Third-party packages (the AI SDK, Mastra and the others) are not part of this repository;
+npm fetches them, each under its own licence, and their notices are theirs.

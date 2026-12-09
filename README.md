@@ -27,7 +27,7 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.2.3
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.3.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
@@ -123,3 +123,9 @@ the adapters' tests against a live server (`tools/test-server.sh`): `OLIVIADB_SE
 `OLIVIADB_ADMIN_KEY`); or `OLIVIADB_IMAGE=<image>`, a Docker image of OliviaDB given a certificate made by
 the script; otherwise `OLIVIADB_CORE` (default `../oliviadb`, a clone beside this repository), from which
 `oliviadb-server` is built with cargo. Node 22.18 or later (the tests run `.ts` files directly).
+
+## Licence
+
+Apache-2.0 (`LICENSE`, `NOTICE`). The OliviaDB core is Apache-2.0 too; OliviaDB Enterprise is a
+separate commercial product. The Apache License does not give rights to the name or the logo
+"OliviaDB" (its section 6): see `TRADEMARKS.md` of the core repository.

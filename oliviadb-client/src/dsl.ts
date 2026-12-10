@@ -713,7 +713,7 @@ function query(params: Record<string, string>): string {
 
 function checked([st, v]: [number, Json]): Json {
   if (st >= 200 && st < 300) return v;
-  throw new OliviaDbError(st, v);
+  throw OliviaDbError.of(st, v);
 }
 
 type Hit = { path: string; record: string; root: Json | undefined };

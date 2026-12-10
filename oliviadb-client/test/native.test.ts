@@ -9,7 +9,7 @@ import { Desc, NativeClient, NativeProtocolError, Node, parseType, trimmed, type
 import { OliviaDbError } from "../src/index.ts";
 import { readFileSync } from "node:fs";
 import * as tls from "node:tls";
-import type { AddressInfo } from "node:net";
+import { createServer, type AddressInfo } from "node:net";
 
 const addr = process.env.OLIVIADB_NATIVE_ADDR;
 const skip = addr ? false : "OLIVIADB_NATIVE_ADDR not set";
@@ -84,6 +84,79 @@ test(
     }
   },
 );
+
+test("admin JSON routes encode the native envelope", { timeout: 5000 }, async () => {
+  const seen: Buffer[] = [];
+  function frame(op: number, stream: number, body: Buffer): Buffer {
+    const header = Buffer.alloc(10);
+    header.writeUInt32BE(6 + body.length);
+    header[4] = op;
+    header.writeUInt32BE(stream, 6);
+    return Buffer.concat([header, body]);
+  }
+
+  const server = createServer((socket) => {
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 10 && buf.length >= 4 + buf.readUInt32BE()) {
+        const end = 4 + buf.readUInt32BE();
+        const stream = buf.readUInt32BE(6);
+        if (buf[4] === 1) {
+          socket.write(frame(2, stream, Buffer.from([0, 1, 4, 116, 101, 115, 116, 0, 16, 0, 0, 0])));
+        } else if (buf[4] === 3) {
+          socket.write(frame(4, stream, Buffer.from([1, 116, 1, 112])));
+        } else if (buf[4] === 0x10) {
+          seen.push(buf.subarray(10, end));
+          socket.write(frame(0x13, stream, Buffer.concat([Buffer.from([0, 200, 11]), Buffer.from('{"ok":true}')])));
+        }
+        buf = buf.subarray(end);
+      }
+    });
+  });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  try {
+    const n = await NativeClient.connectTcp("127.0.0.1", (server.address() as AddressInfo).port, "token", "test");
+    try {
+      const id = "sha256:example";
+      const replies = await Promise.all([
+        n.layoutGet(id),
+        n.adminLayouts(),
+        n.adminLayouts(id),
+        n.aggEraseSubject("Shelf", "S1"),
+        n.aggEraseSubject("Shelf", "S1", "ae_state"),
+        n.adminReport("stats"),
+        n.adminReport("check"),
+        n.memoryIndexPurge(),
+      ]);
+      assert.deepEqual(
+        replies,
+        Array.from({ length: 8 }, () => [200, { ok: true }]),
+      );
+      assert.deepEqual(
+        seen,
+        [
+          [10, id, ""],
+          [11, "", ""],
+          [11, id, ""],
+          [12, "", '{"aggregate":"Shelf","subject":"S1"}'],
+          [12, "", '{"aggregate":"Shelf","subject":"S1","request_state":"ae_state"}'],
+          [13, "", ""],
+          [14, "", ""],
+          [15, "", "{}"],
+        ].map(([route, path, body]) => {
+          const p = Buffer.from(String(path));
+          const b = Buffer.from(String(body));
+          return Buffer.concat([Buffer.from([Number(route), p.length]), p, Buffer.from([0, b.length]), b]);
+        }),
+      );
+    } finally {
+      n.close();
+    }
+  } finally {
+    server.close();
+  }
+});
 
 async function http(method: string, path: string, body?: unknown): Promise<Record<string, unknown>> {
   const r = await fetch(`${process.env.OLIVIADB_SERVER_URL}${path}`, {

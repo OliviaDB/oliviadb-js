@@ -1,6 +1,6 @@
 {
   "name": "@olivia-db/client",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Client for OliviaDB's network API: agent memory and layer-1 reads, and the native protocol (Node.js)",
   "license": "Apache-2.0",
   "type": "module",
@@ -31,7 +31,7 @@
     "directory": "oliviadb-client"
   },
   "engines": {
-    "node": ">=18"
+    "node": ">=22.18"
   },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",

@@ -17,6 +17,9 @@
  * connection or a retryable 503 moves the client to the primary (failover). Do not pool clients.
  */
 
+import { readCaFile } from "./pem.ts";
+import https from "node:https";
+import { Readable } from "node:stream";
 import { trimEndChar } from "./text.ts";
 
 export type Json = Record<string, unknown>;
@@ -134,6 +137,15 @@ export interface ClientOptions {
   retries?: number;
   traceparent?: string;
   fetch?: typeof fetch;
+  /** How long one exchange may take (default 30 s): a request that passes it is given up. A
+   *  write that was sent is then {@link OutcomeUnknownError}; a read goes to the next node, or
+   *  fails with {@link UnavailableError}. */
+  timeoutMs?: number;
+  /** Trust the certificates of this PEM text (and not the platform's roots): a server with a
+   *  certificate of its own. Requests then go through `node:https`. */
+  ca?: string | Buffer;
+  /** Trust the certificates of this PEM file; see `ca`. */
+  caFile?: string;
 }
 
 export class OliviaDbError extends Error {
@@ -142,15 +154,149 @@ export class OliviaDbError extends Error {
   readonly detail: string;
   readonly retryable: boolean;
   readonly problem: Json;
-  constructor(status: number, problem: Json) {
+  constructor(status: number, problem: Json, options?: { cause?: unknown }) {
     const text = (v: unknown) => (typeof v === "string" ? v : "");
-    super(`${status} ${text(problem.type)}: ${text(problem.detail)}`);
+    super(`${status} ${text(problem.type)}: ${text(problem.detail)}`, options);
     this.status = status;
     this.problem = problem;
     this.type = text(problem.type);
     this.detail = text(problem.detail);
     this.retryable = problem.retryable === true;
   }
+
+  /** The error of an answer, of the subclass its status and type say (what a caller handles
+   *  apart): `NotFoundError`, `ConflictError`, `PreconditionFailedError`, `ForbiddenError`,
+   *  `InvalidRequestError`, `UnavailableError`, `OutcomeUnknownError`; else this class. */
+  static of(status: number, problem: Json, options?: { cause?: unknown }): OliviaDbError {
+    if (
+      problem.type === "outcome-unknown" ||
+      (typeof problem.type === "string" && problem.type.endsWith("/outcome-unknown")) ||
+      status === 504
+    ) {
+      // A 504 the server marks retryable (REMEMBER's, idempotent) is not an unknown outcome.
+      if (problem.retryable !== true) return new OutcomeUnknownError(status, problem, options);
+      return new UnavailableError(status, problem, options);
+    }
+    switch (status) {
+      case 404:
+        return new NotFoundError(status, problem, options);
+      case 409:
+        return new ConflictError(status, problem, options);
+      case 412:
+        return new PreconditionFailedError(status, problem, options);
+      case 403:
+        return new ForbiddenError(status, problem, options);
+      case 400:
+      case 422:
+        return new InvalidRequestError(status, problem, options);
+      case 429:
+      case 503:
+        return new UnavailableError(status, problem, options);
+      default:
+        return new OliviaDbError(status, problem, options);
+    }
+  }
+
+  private text(member: string): string | undefined {
+    const v = this.problem[member];
+    return typeof v === "string" ? v : undefined;
+  }
+
+  /** The index the problem names (a unique index that holds the key, an unknown index). */
+  get index(): string | undefined {
+    return this.text("index");
+  }
+  /** The node that already holds the key (a conflict on insert). */
+  get existing(): string | undefined {
+    return this.text("existing");
+  }
+  /** The grant that refused the request (403). */
+  get grant(): string | undefined {
+    return this.text("grant");
+  }
+  /** The limit that was exceeded (a listing above the grant's `limit`). */
+  get limit(): number | undefined {
+    const v = this.problem.limit;
+    if (typeof v === "number") return v;
+    return typeof v === "string" && /^\d+$/.test(v) ? Number(v) : undefined;
+  }
+  /** The field a validation failure is about. */
+  get field(): string | undefined {
+    return this.text("field");
+  }
+  /** The target a reference points to that does not exist, or that blocks a delete. */
+  get target(): string | undefined {
+    return this.text("target");
+  }
+}
+
+/** 404: no such node, index entry or route. */
+export class NotFoundError extends OliviaDbError {}
+/** 409: the node exists already, a unique index holds the key, a reference blocks the delete. */
+export class ConflictError extends OliviaDbError {}
+/** 412: the node changed since the version the write named (`expected_version`). */
+export class PreconditionFailedError extends OliviaDbError {}
+/** 403: no grant covers the request. */
+export class ForbiddenError extends OliviaDbError {}
+/** 400 or 422: the request is not valid. */
+export class InvalidRequestError extends OliviaDbError {}
+/** 429 or 503, or a request that never left (no connection): not done, sending it again is safe. */
+export class UnavailableError extends OliviaDbError {}
+/** 504, or a write that was sent and whose answer did not come (timeout, connection lost): it may
+ *  or may not have been applied. Read before sending it again. */
+export class OutcomeUnknownError extends OliviaDbError {
+  /** The version the write is in on the node that answered, when the server said. */
+  get version(): bigint | undefined {
+    const v = this.problem.version;
+    return typeof v === "string" && /^\d+$/.test(v) ? BigInt(v) : typeof v === "number" ? BigInt(v) : undefined;
+  }
+}
+
+function transportError(cls: "unavailable" | "outcome-unknown", detail: string, cause: unknown): OliviaDbError {
+  return cls === "unavailable"
+    ? new UnavailableError(503, { type: "unavailable", detail, retryable: true }, { cause })
+    : new OutcomeUnknownError(504, { type: "outcome-unknown", detail, retryable: false }, { cause });
+}
+
+/** Whether a failure of `fetch` came before the request was sent: nothing was applied. */
+function notSent(err: unknown): boolean {
+  const e = err as { code?: unknown; cause?: { code?: unknown } };
+  const code = e?.cause?.code ?? e?.code;
+  return (
+    typeof code === "string" &&
+    ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code)
+  );
+}
+
+/** A `fetch` over `node:https` with its own agent (its CA): what `ca` and `caFile` use. It makes
+ *  the requests the client makes: a method, headers, a string body, a signal. */
+function httpsFetch(agent: https.Agent): typeof fetch {
+  return (input: string | URL | Request, init: RequestInit = {}) =>
+    new Promise<Response>((resolve, reject) => {
+      const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+      const headers: Record<string, string> = {};
+      new Headers(init.headers).forEach((v, k) => (headers[k] = v));
+      const req = https.request(
+        url,
+        { method: init.method ?? "GET", headers, agent, signal: init.signal ?? undefined },
+        (res) => {
+          const h = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (Array.isArray(v)) v.forEach((x) => h.append(k, x));
+            else if (v !== undefined) h.set(k, v);
+          }
+          const noBody = res.statusCode === 204 || res.statusCode === 304;
+          resolve(
+            new Response(noBody ? null : (Readable.toWeb(res) as ReadableStream<Uint8Array>), {
+              status: res.statusCode ?? 0,
+              headers: h,
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.end(typeof init.body === "string" ? init.body : undefined);
+    });
 }
 
 function clean(o: object): Json {
@@ -160,23 +306,50 @@ function clean(o: object): Json {
 export class OliviaDbClient {
   private readonly bases: string[];
   private cur = 0;
-  private readonly auth: string;
+  /** The credential; a private field, so that printing or serializing the client never shows it. */
+  readonly #auth: string;
   private readonly retries: number;
   private readonly traceparent?: string;
   private readonly f: typeof fetch;
+  private readonly timeoutMs: number;
+  private readonly agent?: https.Agent;
+  private closed = false;
 
   constructor(o: ClientOptions) {
     if ((o.token === undefined) === (o.apiKey === undefined)) throw new Error("give either token or apiKey");
     this.bases = (Array.isArray(o.baseUrl) ? o.baseUrl : [o.baseUrl]).map((u) => trimEndChar(u, "/"));
     if (this.bases.length === 0) throw new Error("no base URL");
-    this.auth = o.token !== undefined ? `Bearer ${o.token}` : `Token ${o.apiKey}`;
+    this.#auth = o.token !== undefined ? `Bearer ${o.token}` : `Token ${o.apiKey}`;
     this.retries = o.retries ?? 3;
     this.traceparent = o.traceparent;
-    this.f = o.fetch ?? fetch;
+    this.timeoutMs = o.timeoutMs ?? 30_000;
+    if (o.fetch !== undefined && (o.ca !== undefined || o.caFile !== undefined))
+      throw new Error(
+        "ca and caFile configure the client's own https agent: they cannot be combined with a custom fetch",
+      );
+    const ca = o.ca ?? (o.caFile !== undefined ? readCaFile(o.caFile) : undefined);
+    if (ca !== undefined && o.fetch === undefined) {
+      this.agent = new https.Agent({ ca, keepAlive: true });
+      this.f = httpsFetch(this.agent);
+    } else {
+      this.f = o.fetch ?? fetch;
+    }
+  }
+
+  /** Ends the client: connections kept open are closed (when it has its own, with `ca` or
+   *  `caFile`), and later requests fail with {@link UnavailableError}. Also `using client = ..`
+   *  and `Symbol.dispose`. Nothing else needs closing: `fetch` makes connections when needed. */
+  close(): void {
+    this.closed = true;
+    this.agent?.destroy();
+  }
+
+  [Symbol.dispose](): void {
+    this.close();
   }
 
   private headers(extra?: Record<string, string>): Record<string, string> {
-    const h: Record<string, string> = { authorization: this.auth, accept: "application/json", ...extra };
+    const h: Record<string, string> = { authorization: this.#auth, accept: "application/json", ...extra };
     if (this.traceparent) h.traceparent = this.traceparent;
     return h;
   }
@@ -191,13 +364,30 @@ export class OliviaDbClient {
     this.cur = i >= 0 ? i : (this.cur + 1) % this.bases.length;
   }
 
-  private async send(method: string, path: string, body?: object, extra?: Record<string, string>): Promise<Response> {
+  /**
+   * One request with the retry contract of the network API: an answer with `retryable: true` was
+   * not done and goes again (at once to the node a 503 names as primary, else the next one, the
+   * same node after Retry-After); a request that could not be sent (no connection) goes to the
+   * next node; a request that was sent and got no answer (timeout, connection reset) goes again
+   * only when `resend` (a read, or a write that carries an idempotency key: `remember` with a
+   * step id); any other write ends as {@link OutcomeUnknownError}. Transport failures are
+   * {@link OliviaDbError}s, not `TypeError`s.
+   */
+  private async send(
+    method: string,
+    path: string,
+    body?: object,
+    extra?: Record<string, string>,
+    resend = method === "GET",
+  ): Promise<{ status: number; text: string }> {
+    if (this.closed) throw transportError("unavailable", "the client is closed", undefined);
     const n = this.bases.length;
     // With several nodes every one gets its turn before the retries run out.
     const budget = this.retries * n;
     for (let attempt = 0; ;) {
       const h = this.headers(body ? { "content-type": "application/json", ...extra } : extra);
       let r: Response;
+      let text: string;
       try {
         r = await this.f(this.base + path, {
           method,
@@ -205,24 +395,37 @@ export class OliviaDbClient {
           body: body
             ? JSON.stringify(clean(body), (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v))
             : undefined,
+          signal: this.timeoutMs > 0 ? AbortSignal.timeout(this.timeoutMs) : undefined,
         });
+        text = await r.text();
       } catch (err) {
-        // A node that is down: the next one (only when there is another).
-        if (n === 1 || attempt >= budget) throw err;
+        const sent = !notSent(err);
+        const why = err instanceof Error ? err.message : String(err);
+        if (sent && !resend) {
+          throw transportError(
+            "outcome-unknown",
+            `${method} ${path}: no answer (${why}); the request may have been applied: read before you write again`,
+            err,
+          );
+        }
+        // A node that is down, or a read that got no answer: the next node (only when there is
+        // another).
+        if (n === 1 || attempt >= budget) {
+          throw transportError("unavailable", `${method} ${path}: ${why}`, err);
+        }
         attempt++;
         this.next(null);
         if (attempt % n === 0) await new Promise((res) => setTimeout(res, 200 * attempt));
         continue;
       }
-      if (r.ok) return r;
-      const text = await r.text();
+      if (r.ok) return { status: r.status, text };
       let p: Json;
       try {
         p = JSON.parse(text) as Json;
       } catch {
         p = { type: "about:blank", detail: text, retryable: false };
       }
-      const e = new OliviaDbError(r.status, p);
+      const e = OliviaDbError.of(r.status, p);
       if (e.retryable && attempt < budget) {
         attempt++;
         this.next(r.headers.get("oliviadb-primary"));
@@ -243,9 +446,10 @@ export class OliviaDbClient {
     path: string,
     body?: object,
     extra?: Record<string, string>,
+    resend?: boolean,
   ): Promise<T> {
-    const r = await this.send(method, path, body, extra);
-    const t = await r.text();
+    const r = await this.send(method, path, body, extra, resend);
+    const t = r.text;
     return (t ? JSON.parse(t) : {}) as T;
   }
 
@@ -259,7 +463,16 @@ export class OliviaDbClient {
   }
 
   remember(a: RememberArgs): Promise<Json> {
-    return this.json("POST", "/v1/memory/remember", a);
+    // Idempotent per step id: sent again after a lost answer, the server replays the first call's
+    // result. Without a step id it would write twice, so it is not.
+    const step = typeof a.step_id === "string" && a.step_id !== "";
+    return this.json(
+      "POST",
+      "/v1/memory/remember",
+      a,
+      step ? { "idempotency-key": a.step_id as string } : undefined,
+      step,
+    );
   }
   recall(a: RecallArgs): Promise<RecallResult> {
     return this.json("POST", "/v1/memory/recall", a);
@@ -296,6 +509,32 @@ export class OliviaDbClient {
   /** First call: {input_required, request_state}; after the confirmation, call again with request_state. */
   eraseSubject(entity: string, request_state?: string): Promise<Json> {
     return this.json("POST", "/v1/admin/subjects/erase", { entity, request_state });
+  }
+
+  /** The numbered fields of a registered writer layout (read scope). */
+  layoutGet(id: string): Promise<Json> {
+    return this.json("GET", `/v1/layouts/${encodeURIComponent(id)}`);
+  }
+
+  /** List registered layouts, or retrieve one and its sources by id (admin). */
+  adminLayouts(id?: string): Promise<Json> {
+    return this.json("GET", id === undefined ? "/v1/admin/layouts" : `/v1/admin/layouts/${encodeURIComponent(id)}`);
+  }
+
+  /** Irreversibly erase an aggregate subject (admin). */
+  aggEraseSubject(aggregate: string, subject: string): Promise<Json> {
+    return this.json("POST", "/v1/admin/aggregates/erase", { aggregate, subject });
+  }
+
+  /** The operator report (stats or check; admin). */
+  async adminReport(which: "stats" | "check"): Promise<Json> {
+    if (which !== "stats" && which !== "check") throw new RangeError("the reports are stats and check");
+    return this.json("GET", `/v1/admin/${which}`);
+  }
+
+  /** Compact deleted recall-index entries out of the live files (admin). */
+  memoryIndexPurge(): Promise<Json> {
+    return this.json("POST", "/v1/admin/memory/index/purge", {});
   }
 
   path(p: string): Promise<Json> {
@@ -482,7 +721,7 @@ export class OliviaDbClient {
       headers: this.headers(extra),
       signal: o.signal,
     });
-    if (!r.ok || !r.body) throw new OliviaDbError(r.status, (await r.json().catch(() => ({}))) as Json);
+    if (!r.ok || !r.body) throw OliviaDbError.of(r.status, (await r.json().catch(() => ({}))) as Json);
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     let buf = "";
     try {

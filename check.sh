@@ -14,6 +14,7 @@ step build
 npm run -s build --workspaces
 step typecheck
 npm run -s typecheck --workspaces
+npx tsc -p examples
 step lint
 npx eslint .
 npx prettier --check .
@@ -22,6 +23,8 @@ python3 -m unittest tools/test_free_port.py  # the test server's port (tools/fre
 . tools/test-server.sh
 step tests
 npm test --workspaces
+step "native example"
+node examples/native-shelf.ts
 step packages
 # Each package ships its built code, declarations and sources, nothing else.
 for w in oliviadb-client adapters/ai-sdk adapters/mastra; do

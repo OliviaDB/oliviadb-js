@@ -30,7 +30,22 @@ console.log((await db.recall({ query: "Where does Ann work?", budget: 300 })).te
 ```
 
 Failures throw `OliviaDbError` (an RFC 9457 problem document); retryable ones are retried as
-the network API defines.
+the network API defines. A refusal is of a subclass a caller can handle apart: `NotFoundError`,
+`ConflictError`, `PreconditionFailedError`, `ForbiddenError`, `InvalidRequestError`,
+`UnavailableError` (not done: sending it again is safe) and `OutcomeUnknownError` (a write that
+was sent and whose answer did not come: read before you write again); the problem's members are
+`e.index`, `e.existing`, `e.grant`, `e.limit`, `e.field` and `e.target`. Transport failures are
+these errors too (the `TypeError` of `fetch` is their `cause`). After a request was sent and no
+answer came, only reads and `remember` with a `step_id` are sent again (to the next node); any
+other write ends as `OutcomeUnknownError`. A request gives up after `timeoutMs` (30 s). A server
+with a certificate of its own: `caFile` (or `ca`); `client.close()` (or `using client = ..`) ends
+the client.
+
+The native protocol (`NativeClient`) times out too (`timeout(ms)`, 30 s) and fails the same way: a
+JSON frame with an error status and an ERROR frame are one error. `ReconnectingNativeClient`
+(`ReconnectingNativeClient.tcp(["db1:7000", "db2:7000"], "token", key)`) connects again after a
+restart or failover, trying the nodes in order: it sends again a request that never left and a
+read, never a write that was sent.
 
 ## Links
 

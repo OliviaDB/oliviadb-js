@@ -8,6 +8,44 @@ server releases).
 
 ## [Unreleased]
 
+### Fixed
+
+- `ReconnectingNativeClient` sent a write again when the server refused it (503, `retryable` false)
+  and then closed the connection. It now sends again only what the client itself reports as not
+  sent, or a refusal the server marks `retryable`.
+- Printing or serializing an `OliviaDbClient` (`util.inspect`, `JSON.stringify`) no longer shows
+  its token or API key.
+- A `caFile` that holds no PEM certificate is refused (`OliviaDbClient`, `NativeClient.connectTls`),
+  and `ca` or `caFile` together with a custom `fetch` is refused: the CA configures the client's own
+  https agent, which a custom `fetch` replaces.
+
+### Changed
+
+- `NativeClient.aggEraseSubject(aggregate, subject, requestState?)`: erasing a data subject needs
+  another admin principal's confirmation (the first call answers 202 with the `request_state` to
+  send back).
+
+## [0.4.0] - 2026-12-10
+
+### Breaking
+
+- A JSON frame of the native protocol with an error status rejects like an ERROR frame instead of resolving as `[status, body]`.
+- A native request on an ended connection rejects as `UnavailableError` (not sent: nothing was applied). Failures are `OliviaDbError` subclasses.
+- A write that was sent and got no answer rejects as `OutcomeUnknownError` and is not sent to another node.
+
+### Changed
+
+- Failures are `OliviaDbError` subclasses (`NotFoundError`, `ConflictError`, `PreconditionFailedError`, `ForbiddenError`, `InvalidRequestError`, `UnavailableError`, `OutcomeUnknownError`) with the problem's members `index`, `existing`, `grant`, `limit`, `field`, `target`. Transport failures of `OliviaDbClient` and `NativeClient` are these errors, not `TypeError` or `Error` (OliviaDB/oliviadb#39).
+- `OliviaDbClient` no longer sends a write to the next node after it was sent and got no answer: it ends as `OutcomeUnknownError`. Reads and `remember` with a `step_id` still are.
+- A JSON frame of the native protocol with an error status rejects like an ERROR frame instead of resolving as `[status, body]`.
+
+### Added
+
+- `OliviaDbClient` options `timeoutMs` (30 s), `ca` and `caFile`; `close()` and `Symbol.dispose`.
+- `NativeClient.timeout(ms)` (30 s default): a request that gets no answer rejects instead of waiting for ever; `Symbol.dispose`.
+- `ReconnectingNativeClient`: a native connection that connects again after a restart or failover (OliviaDB/oliviadb#51).
+- Proposals (core `docs/proposals.md`): submit, list, inspect, approve, reject and withdraw an agent's proposed change set (`proposal_submit`, `proposals`, `proposal`... in the native protocol client, route `0x08`).
+
 ## [0.3.0] - 2026-12-09
 
 ### Changed

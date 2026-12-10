@@ -37,6 +37,24 @@ test("errors are problem documents", { skip }, async () => {
   }
 });
 
+test("operator routes use the HTTP rights", { skip }, async () => {
+  const agent = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
+  const admin = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_ADMIN_KEY });
+  assert.ok(Array.isArray((await admin.adminReport("stats")).trees));
+  assert.equal((await admin.adminReport("check")).result, "clean");
+  assert.ok(Array.isArray((await admin.adminLayouts()).layouts));
+  if (process.env.OLIVIADB_API_KEY !== process.env.OLIVIADB_ADMIN_KEY) {
+    for (const call of [
+      () => agent.adminReport("stats"),
+      () => agent.adminLayouts(),
+      () => agent.aggEraseSubject("Shelf", "S1"),
+      () => agent.memoryIndexPurge(),
+    ]) {
+      await assert.rejects(call, (e: unknown) => e instanceof OliviaDbError && e.status === 403);
+    }
+  }
+});
+
 test("watch events", { skip }, async () => {
   const oliviadb = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
   const id = await oliviadb.watch({ entities: ["Zed"] });

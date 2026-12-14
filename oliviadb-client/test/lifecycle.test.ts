@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // OliviaDB/oliviadb#109: error names, one `catch` for every error the client throws, no Node.js
 // built-in imported when the module loads (the HTTP client runs where `fetch` is), `unref()`, an
-// AbortSignal that ends a change stream, `await using` (a clean close). Against an in-process
+// AbortSignal that ends a change stream, `Symbol.asyncDispose` (a clean close, what `await using` calls). Against an in-process
 // native server that speaks the handshake of spec native-protocol.md section 3.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -141,12 +141,18 @@ test("await using: a clean close that ends change streams and the socket", async
   const s = await server();
   let iteration: Promise<string> | undefined;
   {
-    await using c = (await NativeClient.connectTcp("127.0.0.1", s.port, "token", "k")).keepalive(null);
-    iteration = (async () => {
-      for await (const _ of c.changes(["Shelf"], "now")) void _;
-      return "ended";
-    })();
-    await new Promise((r) => setTimeout(r, 100));
+    // What `await using c = ...` does, spelled out: the syntax is not in Node 22's parser, the
+    // oldest supported Node (engines), though Symbol.asyncDispose is.
+    const c = (await NativeClient.connectTcp("127.0.0.1", s.port, "token", "k")).keepalive(null);
+    try {
+      iteration = (async () => {
+        for await (const _ of c.changes(["Shelf"], "now")) void _;
+        return "ended";
+      })();
+      await new Promise((r) => setTimeout(r, 100));
+    } finally {
+      await c[Symbol.asyncDispose]();
+    }
   }
   assert.equal(await Promise.race([iteration, new Promise((r) => setTimeout(() => r("hung"), 3000))]), "ended");
   const c2 = await NativeClient.connectTcp("127.0.0.1", s.port, "token", "k");

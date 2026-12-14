@@ -22,6 +22,7 @@ import {
   defaultOf,
   encodeFields,
   changeOf,
+  cutsOf,
   twinSuffix,
   type FieldDef,
   type ModelType,
@@ -170,6 +171,28 @@ test("a node of an older layout is read by field number; a conflicting type is a
   );
 });
 
+test("code a version behind reads nodes of a widened enum; a new member is a mismatch naming it", () => {
+  // Core issue 85: `schema plan` called the change "enum widened"; the model has one member less
+  // than the layout the nodes were written with.
+  const written = [
+    [1, "balance", "decimal(18,2)"],
+    [2, "kind", '{"enum":[{"name":"a","value":"A"},{"name":"b","value":"B"},{"name":"frozen","value":"F"}]}'],
+    [3, "x_val", "string(4)"],
+  ] as const;
+  const layouts = { fields: (id: string) => (id === "sha256:new" ? written : null) };
+  const ok = { type: "Account", layout: "sha256:new", key: { number: "1" }, fields: { balance: "1.00", kind: "b" } };
+  assert.equal(decode(ACCOUNT, ok, layouts).kind.kind, "b");
+  const frozen = { ...ok, path: "Customer/C1/Account/A2", fields: { balance: "1.00", kind: "frozen" } };
+  assert.throws(
+    () => decode(ACCOUNT, frozen, layouts),
+    (e: unknown) =>
+      e instanceof SchemaMismatchError &&
+      e.message.includes("kind (field 2)") &&
+      e.message.includes("frozen") &&
+      e.message.includes("node Customer/C1/Account/A2: "),
+  );
+});
+
 test("defaults and compatible types", () => {
   assert.deepEqual(
     ["decimal(18,2)", "decimal(5,0)", "int32", "bytes(2)", "timestamp", "date", "bool", "text"].map(defaultOf),
@@ -178,7 +201,68 @@ test("defaults and compatible types", () => {
   const e1 = '{"enum":[{"name":"open","value":"O"}]}';
   const e2 = '{"enum":[{"name":"open","value":"O"},{"name":"closed","value":"C"}]}';
   assert.equal(defaultOf(e2), "open");
-  // Widening an enum is compatible, narrowing is not.
-  assert.ok(compatible(e1, e2) && !compatible(e2, e1));
+  // An enum one side widens is compatible both ways (new code reads an older node, code a
+  // version behind a newer one); an enum whose members differ is not.
+  assert.ok(compatible(e1, e2) && compatible(e2, e1));
+  const e3 = '{"enum":[{"name":"open","value":"X"}]}';
+  assert.ok(!compatible(e1, e3) && !compatible(e3, e1));
   assert.ok(!compatible("string(80)", "string(120)") && !compatible("int32", "int64"));
+});
+
+test("a cut tree names its cut listings, the empty next being a listing not started", () => {
+  // docs/network-api.md, Reads: the tree node's `next` maps each cut listing's path to the next
+  // of a plain listing; an empty text is a listing the 1000 nodes of a tree stopped before
+  // its first child.
+  const v = { path: "Customer/C9", next: { "Customer/C9/Note": "b~02", "Customer/C9/Card": "" } };
+  assert.deepEqual(
+    cutsOf(v).sort((a, b) => a.listing.localeCompare(b.listing)),
+    [
+      { listing: "Customer/C9/Card", next: "" },
+      { listing: "Customer/C9/Note", next: "b~02" },
+    ],
+  );
+  assert.deepEqual(cutsOf({ path: "Customer/C9" }), []);
+});
+
+test("a node read leaves the child lists empty and isTree false; a tree read fills them", () => {
+  // docs/typed-clients.md: "a node read leaves them empty"; the other clients (Java, Rust, Python)
+  // give an empty list too, with isTree/is_tree telling whether the subtree was read.
+  interface Note {
+    text: string;
+  }
+  interface Shelf {
+    id: string;
+    notes: Note[];
+    isTree: boolean;
+  }
+  const NOTE: ModelType<Note> = {
+    type: "Shelf/Note",
+    layout: "sha256:bb",
+    numbered: [],
+    key: {},
+    twin: true,
+    fields: { text: f("text", V.str) },
+    children: {},
+    decl: { text: f("text", V.str) },
+    writable: ["text"],
+  };
+  const SHELF: ModelType<Shelf> = {
+    type: "Shelf",
+    layout: "sha256:cc",
+    numbered: [],
+    key: { id: f("id", V.str) },
+    twin: false,
+    fields: {},
+    children: { notes: ["Note", () => NOTE] },
+    decl: {},
+    writable: [],
+  };
+  const node = { type: "Shelf", layout: "sha256:cc", key: { id: "s" }, fields: {} };
+  const read = decode(SHELF, node);
+  assert.deepEqual([read.notes, read.isTree], [[], false]);
+  const tree = decode(SHELF, {
+    ...node,
+    children: { Note: [{ type: "Note", layout: "sha256:bb", key: {}, fields: { text: "a" } }] },
+  });
+  assert.deepEqual([tree.notes.map((n) => n.text), tree.isTree], [["a"], true]);
 });

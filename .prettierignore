@@ -4,3 +4,5 @@ package-lock.json
 *.png
 # Prose keeps its own line breaks and tables.
 *.md
+# A copy of the specification's file, kept byte for byte (its hash is pinned).
+oliviadb-client/test/conformance/

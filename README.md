@@ -27,7 +27,7 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.4.0
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
@@ -115,6 +115,31 @@ const owner = await db.lookup(Index.cardByPan("5500000000000004")); // Customer 
 The contract is the network API of the specification repository (`oliviadb-spec`,
 `oliviadb-api.openapi.json`); `COMPATIBILITY.md` there lists which server versions each
 release of this client works with.
+
+## Testing
+
+`@olivia-db/client/testing` has `OliviaDbContainer`: the server with your schema and keys in a Docker
+container (the `docker` command, no other package), a client of each protocol per principal, `restartWith`,
+`cli`, restart-free `freshTenant` and NDJSON fixtures. Three ways to a server in a test (the core's
+[testing page](https://olivia-db.com/testing/) has the details):
+
+```ts
+import { OliviaDbContainer } from "@olivia-db/client/testing";
+
+// 1. A container: data survives restartWith(...), for tests of a schema's evolution.
+const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.0", { schema: "ledger.olv" });
+db.addKey("teller");
+await db.start();
+
+// 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
+//    thrown away when the server ends. restartWith is refused.
+const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.0", { schema: "ledger.olv", ephemeral: true });
+```
+
+3. **In process:** there is no embedded mode for aggregates in JavaScript (the engine is the server's, in
+   Rust). The in-process mode is the Rust crate `oliviadb-embedded`; here use the ephemeral container, or run the
+   release's `oliviadb-server --config FILE --ephemeral` (`"dir": ":memory:"`) from the test's setup, which needs
+   no Docker.
 
 ## Checks
 

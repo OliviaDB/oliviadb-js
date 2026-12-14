@@ -47,6 +47,23 @@ JSON frame with an error status and an ERROR frame are one error. `ReconnectingN
 restart or failover, trying the nodes in order: it sends again a request that never left and a
 read, never a write that was sent.
 
+## Await every write
+
+Every write of the typed API (`db.insert`, `db.update`, `db.put`, `db.delete`, `t.update...` inside
+`db.txn`, `db.commit`) returns a promise. A promise nobody awaits is a write nobody checked: its
+failure is an unhandled rejection, and the program goes on as if the data were stored. Turn on the
+`@typescript-eslint/no-floating-promises` rule for code that uses the client (it needs type-aware
+linting):
+
+```js
+// eslint.config.js
+export default [{ rules: { "@typescript-eslint/no-floating-promises": "error" } }];
+```
+
+A transaction is closed when it is sent: an operation added afterwards (a callback that keeps the
+`t` it was given, an `updateChecked` nobody awaited) throws `TxnClosedError` instead of being lost.
+Refs OliviaDB/oliviadb#107.
+
 ## Links
 
 * Documentation: <https://docs.olivia-db.com/>

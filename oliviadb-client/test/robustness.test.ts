@@ -177,6 +177,25 @@ test("a node that is down is passed over, and with no node left the failure is a
   b.close();
 });
 
+test("a failover that takes longer than a few attempts is waited for", async () => {
+  // Issue 158: the primary is dead, the standby answers 503 retryable (naming it) until it is
+  // promoted; three rounds gave up before the promotion.
+  const dead = await deadUrl();
+  let okAt = Date.now() + 1500;
+  const b = await node((_n, _req, res) => {
+    if (Date.now() < okAt) {
+      res.setHeader("oliviadb-primary", dead);
+      res.setHeader("retry-after", "0");
+      json(res, 503, problem(503, "unavailable", { retryable: true }));
+    } else json(res, 200, { ok: true });
+  });
+  assert.deepEqual(await client([dead, b.url], { retries: 3 }).request("GET", "/v1/x"), { ok: true });
+  // `retryForMs: 0` is the count alone, which gives up first.
+  okAt = Date.now() + 1500;
+  await assert.rejects(client([dead, b.url], { retries: 1, retryForMs: 0 }).request("GET", "/v1/x"), UnavailableError);
+  b.close();
+});
+
 test("a request that waits too long ends at the timeout", async () => {
   const a = await node(() => {});
   const t0 = Date.now();
@@ -252,7 +271,7 @@ test("caFile: a server with a certificate of its own is trusted, one that is not
 
 // ---- the native protocol ----
 
-type Mode = "json409" | "error404" | "silent" | "close" | "ok" | "refuse503";
+type Mode = "json409" | "error404" | "silent" | "close" | "ok" | "refuse503" | "slow";
 
 function frame(op: number, stream: number, body: Uint8Array): Buffer {
   const f = Buffer.alloc(10 + body.length);
@@ -289,8 +308,19 @@ function statusBody(st: number, retryable?: boolean): Buffer {
 }
 
 /** A native server: the n-th connection behaves as `mode(n)` says. */
-async function nativeServer(mode: (n: number) => Mode) {
-  const state = { connections: 0, requests: 0, sockets: [] as net.Socket[] };
+async function nativeServer(mode: (n: number) => Mode, limits: { maxFrame?: number; maxStreams?: number } = {}) {
+  const state = { connections: 0, requests: 0, inflight: 0, peak: 0, sockets: [] as net.Socket[] };
+  const maxFrame = Buffer.alloc(4);
+  maxFrame.writeUInt32BE(limits.maxFrame ?? 1 << 20);
+  const options =
+    limits.maxStreams === undefined
+      ? Buffer.from([0])
+      : Buffer.concat([
+          Buffer.from([1, 11]),
+          Buffer.from("max_streams"),
+          Buffer.from([String(limits.maxStreams).length]),
+          Buffer.from(String(limits.maxStreams)),
+        ]);
   const srv = net.createServer((s) => {
     const m = mode(state.connections++);
     state.sockets.push(s);
@@ -309,7 +339,7 @@ async function nativeServer(mode: (n: number) => Mode) {
         const stream = f.readUInt32BE(2);
         if (hello < 2) {
           if (++hello === 2) {
-            const ready = Buffer.concat([Buffer.from([0, 1, 4]), Buffer.from("test"), Buffer.from([0, 0x10, 0, 0, 0])]);
+            const ready = Buffer.concat([Buffer.from([0, 1, 4]), Buffer.from("test"), maxFrame, options]);
             s.write(frame(0x02, 1, ready));
             s.write(frame(0x04, 1, Buffer.from([1, 0x74, 1, 0x70])));
           }
@@ -320,7 +350,16 @@ async function nativeServer(mode: (n: number) => Mode) {
         if (m === "json409") s.write(frame(0x13, stream, statusBody(409)));
         else if (m === "error404") s.write(frame(0x14, stream, statusBody(404)));
         else if (m === "ok") s.write(frame(0x13, stream, statusBody(200)));
-        else if (m === "close") s.destroy();
+        else if (m === "slow") {
+          // 200 after 40 ms; 429 for a request over READY's max_streams.
+          const now = ++state.inflight;
+          state.peak = Math.max(state.peak, now);
+          setTimeout(() => {
+            state.inflight--;
+            const over = limits.maxStreams !== undefined && now > limits.maxStreams;
+            s.write(frame(0x13, stream, statusBody(over ? 429 : 200)));
+          }, 40);
+        } else if (m === "close") s.destroy();
         else if (m === "refuse503") {
           // A refusal by the server (nothing was applied), then the connection ends.
           s.write(frame(0x14, stream, statusBody(503, false)));
@@ -361,6 +400,31 @@ test("native: a JSON frame with an error status and an ERROR frame are the same 
   }
 });
 
+test("native: a request larger than max_frame is refused locally and the connection goes on", async () => {
+  // Issue 175: the server closed the connection on it; the caller was told "outcome unknown".
+  const s = await nativeServer(() => "ok", { maxFrame: 4096 });
+  const c = (await NativeClient.connectTcp("127.0.0.1", s.port, "token", "k")).keepalive(null);
+  const e = await c.write("POST", "Shelf/x", { memo: "x".repeat(10_000) }).catch((x: unknown) => x);
+  assert.ok(e instanceof OliviaDbError && e.status === 413 && !(e instanceof OutcomeUnknownError), String(e));
+  assert.equal(s.state.requests, 0, "nothing was sent");
+  assert.ok(!c.closed);
+  assert.deepEqual((await c.write("POST", "Shelf/x", {}))[1], { ok: true });
+  c.close();
+  s.close();
+});
+
+test("native: requests in flight stay within the max_streams of READY", async () => {
+  // Issue 176: more requests than max_streams were sent and the excess was answered 429.
+  const s = await nativeServer(() => "slow", { maxStreams: 2 });
+  const c = (await NativeClient.connectTcp("127.0.0.1", s.port, "token", "k")).keepalive(null);
+  const all = await Promise.all(Array.from({ length: 8 }, () => c.write("POST", "Shelf/x", {})));
+  assert.deepEqual(new Set(all.map((r) => r[0])), new Set([200]));
+  assert.ok(s.state.peak <= 2, `${s.state.peak} requests in flight at once`);
+  assert.equal(s.state.requests, 8);
+  c.close();
+  s.close();
+});
+
 test("native: a request that gets no answer ends at the timeout", async () => {
   const s = await nativeServer(() => "silent");
   const c = (await NativeClient.connectTcp("127.0.0.1", s.port, "token", "k")).keepalive(null).timeout(300);
@@ -371,6 +435,27 @@ test("native: a request that gets no answer ends at the timeout", async () => {
   assert.equal(s.state.requests, 1, "sent once");
   const r = await c.get("Shelf/x").catch((x: unknown) => x);
   assert.ok(r instanceof UnavailableError, String(r));
+  assert.ok(!c.closed);
+  c.close();
+  s.close();
+});
+
+test("native: a request's own timeoutMs and signal (#109): a read throws the reason, a sent write is outcome unknown", async () => {
+  const s = await nativeServer(() => "silent");
+  const c = (await NativeClient.connectTcp("127.0.0.1", s.port, "token", "k")).keepalive(null).timeout(60_000);
+  const t0 = Date.now();
+  const e = await c.write("POST", "Shelf/x", {}, { timeoutMs: 100 }).catch((x: unknown) => x);
+  assert.ok(e instanceof OutcomeUnknownError && /100 ms/.test(e.message), String(e));
+  assert.ok(Date.now() - t0 < 5000);
+  const ac = new AbortController();
+  setTimeout(() => ac.abort(new Error("caller gave up")), 50);
+  const r = await c.get("Shelf/x", {}, { signal: ac.signal }).catch((x: unknown) => x);
+  assert.ok(r instanceof Error && r.message === "caller gave up", String(r));
+  const ac2 = new AbortController();
+  setTimeout(() => ac2.abort(), 50);
+  const w = await c.write("POST", "Shelf/y", {}, { signal: ac2.signal }).catch((x: unknown) => x);
+  assert.ok(w instanceof OutcomeUnknownError && /aborted by the caller/.test(w.message), String(w));
+  assert.equal(s.state.requests, 3, "each request sent once");
   assert.ok(!c.closed);
   c.close();
   s.close();
@@ -512,3 +597,105 @@ test("a CA file without a PEM certificate is refused, and ca does not go with a 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("native: a node that never answers the handshake is given up at the connect timeout (#159)", async () => {
+  // net.connect had no timeout and the handshake waited for ever: a node that accepts and says
+  // nothing held the client and the second node was never tried.
+  const held: net.Socket[] = [];
+  const mute = net.createServer((s) => held.push(s));
+  await new Promise<void>((r) => mute.listen(0, "127.0.0.1", r));
+  const mp = (mute.address() as net.AddressInfo).port;
+  try {
+    const t0 = Date.now();
+    const e = await NativeClient.connectTcp("127.0.0.1", mp, "token", "k", 400).catch((x: unknown) => x);
+    assert.ok(e instanceof Error && /within 400 ms/.test(e.message), String(e));
+    assert.ok(Date.now() - t0 < 5000);
+    const live = await nativeServer(() => "ok");
+    const t1 = Date.now();
+    const c = ReconnectingNativeClient.tcp([`127.0.0.1:${mp}`, `127.0.0.1:${live.port}`], "token", "k", 400);
+    assert.equal((await c.write("POST", "Shelf/x", {}))[0], 200);
+    assert.ok(Date.now() - t1 < 5000);
+    // The connection made is not cut at the connect timeout.
+    await new Promise((r) => setTimeout(r, 600));
+    assert.equal((await c.write("POST", "Shelf/y", {}))[0], 200);
+    assert.equal(live.state.connections, 1);
+    c.close();
+    live.close();
+  } finally {
+    for (const s of held) s.destroy();
+    mute.close();
+  }
+});
+
+test("native: connect failures are UnavailableError and an AbortSignal ends a connect (#106)", async () => {
+  // A node that accepts and says nothing: the timeout is an UnavailableError, not a plain Error.
+  const held: net.Socket[] = [];
+  const mute = net.createServer((s) => held.push(s));
+  await new Promise<void>((r) => mute.listen(0, "127.0.0.1", r));
+  const mp = (mute.address() as net.AddressInfo).port;
+  try {
+    const late = await NativeClient.connectTcp("127.0.0.1", mp, "token", "k", 300).catch((x: unknown) => x);
+    assert.ok(late instanceof UnavailableError && late.retryable, String(late));
+    // Nothing listens on a port that was just freed: the refusal is an UnavailableError too.
+    const free = net.createServer();
+    await new Promise<void>((r) => free.listen(0, "127.0.0.1", r));
+    const fp = (free.address() as net.AddressInfo).port;
+    await new Promise((r) => free.close(r));
+    const refused = await NativeClient.connectTcp("127.0.0.1", fp, "token", "k").catch((x: unknown) => x);
+    assert.ok(refused instanceof UnavailableError, String(refused));
+    // An abort ends the connect at once, with the signal's reason, without waiting for the timeout.
+    const ac = new AbortController();
+    const t0 = Date.now();
+    const p = NativeClient.connectTcp("127.0.0.1", mp, "token", "k", 60_000, ac.signal).catch((x: unknown) => x);
+    setTimeout(() => ac.abort(new Error("stop")), 100);
+    const aborted = await p;
+    assert.ok(aborted instanceof Error && aborted.message === "stop", String(aborted));
+    assert.ok(Date.now() - t0 < 5000);
+    // Already aborted: no connection is made.
+    const pre = await NativeClient.connectTcp(
+      "127.0.0.1",
+      mp,
+      "token",
+      "k",
+      60_000,
+      AbortSignal.abort(new Error("pre")),
+    ).catch((x: unknown) => x);
+    assert.ok(pre instanceof Error && pre.message === "pre", String(pre));
+  } finally {
+    for (const s of held) s.destroy();
+    mute.close();
+  }
+});
+
+test("native: a reconnecting client waits longer after each failed connect (#106)", async () => {
+  // Nothing listens on this port: every connect is refused. The waits are 0, 50 and 100 ms.
+  const free = net.createServer();
+  await new Promise<void>((r) => free.listen(0, "127.0.0.1", r));
+  const fp = (free.address() as net.AddressInfo).port;
+  await new Promise((r) => free.close(r));
+  const c = ReconnectingNativeClient.tcp([`127.0.0.1:${fp}`], "token", "k", 1000);
+  const t0 = Date.now();
+  for (let i = 0; i < 3; i++) await assert.rejects(c.get("Shelf/x"), UnavailableError);
+  assert.ok(Date.now() - t0 >= 140, `three failed connects took ${Date.now() - t0} ms`);
+  c.close();
+});
+
+test(
+  "native: ReconnectingNativeClient.tls connects over TLS to the live server (#106)",
+  {
+    skip:
+      process.env.OLIVIADB_NATIVE_ADDR && process.env.OLIVIADB_NATIVE_TLS === "1"
+        ? false
+        : "the native protocol is not TLS here",
+  },
+  async () => {
+    const c = ReconnectingNativeClient.tls(
+      [process.env.OLIVIADB_NATIVE_ADDR!],
+      "token",
+      process.env.OLIVIADB_API_KEY!,
+      { caFile: process.env.OLIVIADB_CA_FILE },
+    );
+    await assert.rejects(c.get("Shelf/does-not-exist"), (e: { status?: number }) => e.status === 404);
+    c.close();
+  },
+);

@@ -78,6 +78,11 @@ async function stepId(thread: string, text: string): Promise<string> {
   return Array.from(new Uint8Array(d).slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+type StreamPart =
+  Awaited<ReturnType<NonNullable<LanguageModelMiddleware["wrapStream"]>>>["stream"] extends ReadableStream<infer P>
+    ? P
+    : never;
+
 type CallOptions = Parameters<NonNullable<LanguageModelMiddleware["transformParams"]>>[0]["params"];
 
 /** The text of the last user message of a prompt. */
@@ -104,6 +109,30 @@ export function oliviaDbMemoryMiddleware({ client, thread, budget = 400 }: Memor
         prompt: [{ role: "system", content: `What you remember (cite refs like [m1]):\n${r.text}` }, ...params.prompt],
       };
     },
+    // The stream of `streamText` / `streamObject`: parts pass through unchanged, and when it
+    // ends without an error part the exchange is remembered as `wrapGenerate` does.
+    wrapStream: async ({ doStream, params }) => {
+      const { stream, ...rest } = await doStream();
+      const asked = lastUserText(params.prompt);
+      let answered = "";
+      let failed = false;
+      const out = stream.pipeThrough(
+        new TransformStream<StreamPart, StreamPart>({
+          transform(part, controller) {
+            if (part.type === "text-delta") answered += part.delta;
+            else if (part.type === "error") failed = true;
+            controller.enqueue(part);
+          },
+          async flush() {
+            if (asked && !failed) {
+              const text = `user: ${asked}\nassistant: ${answered}`;
+              await client.remember({ thread, text, step_id: await stepId(thread, text) });
+            }
+          },
+        }),
+      );
+      return { stream: out, ...rest };
+    },
     wrapGenerate: async ({ doGenerate, params }) => {
       const result = await doGenerate();
       const asked = lastUserText(params.prompt);
@@ -128,14 +157,63 @@ export function withOliviaDbMemory(model: WrappableModel, opts: MemoryOptions): 
   return wrapLanguageModel({ model, middleware: oliviaDbMemoryMiddleware(opts) });
 }
 
-/** Chat persistence: the UI messages of a chat as one OliviaDB document, replaced on save. */
+/** Characters of JSON in one stored piece: a document is limited to 1 MiB (the request body limit). */
+export const CHAT_PIECE = 256 * 1024;
+
+/**
+ * Chat persistence: the UI messages of a chat in OliviaDB agent state, replaced on save. A chat
+ * that fits in one piece (`CHAT_PIECE` characters of JSON) is one document; a longer one is
+ * split by messages into pieces in the namespace `[...root, chatId]`, written before the
+ * document that names them, so a reader sees the old chat or the new one. (One message longer
+ * than a piece is one piece of its own and must still fit in a document: 1 MiB.)
+ */
 export async function saveChat(
   client: OliviaDbClient,
   chatId: string,
   messages: unknown[],
   root: string[] = ["ai-sdk", "chats"],
 ): Promise<void> {
-  await client.statePut({ namespace: root, key: chatId, value: { messages }, index: false });
+  const groups: unknown[][] = [];
+  let size = 0;
+  for (const m of messages) {
+    const n = JSON.stringify(m).length + 1;
+    if (groups.length === 0 || size + n > CHAT_PIECE) {
+      groups.push([]);
+      size = 0;
+    }
+    groups[groups.length - 1].push(m);
+    size += n;
+  }
+  if (groups.length <= 1) {
+    const old = await stateHead(client, chatId, root);
+    await client.statePut({ namespace: root, key: chatId, value: { messages }, index: false });
+    await dropPieces(client, chatId, root, old);
+    return;
+  }
+  const old = await stateHead(client, chatId, root);
+  const gen = crypto.randomUUID();
+  for (let i = 0; i < groups.length; i++) {
+    await client.statePut({
+      namespace: [...root, chatId],
+      key: `${gen}-${i}`,
+      value: { messages: groups[i] },
+      index: false,
+    });
+  }
+  await client.statePut({ namespace: root, key: chatId, value: { gen, pieces: groups.length }, index: false });
+  await dropPieces(client, chatId, root, old);
+}
+
+type Head = { messages?: unknown[]; gen?: string; pieces?: number } | null;
+
+async function stateHead(client: OliviaDbClient, chatId: string, root: string[]): Promise<Head> {
+  const it = await client.stateGet(root, chatId);
+  return it ? (it.value as Head) : null;
+}
+
+async function dropPieces(client: OliviaDbClient, chatId: string, root: string[], head: Head): Promise<void> {
+  if (!head?.gen) return;
+  for (let i = 0; i < (head.pieces ?? 0); i++) await client.stateDelete([...root, chatId], `${head.gen}-${i}`);
 }
 
 export async function loadChat<T = unknown>(
@@ -143,8 +221,23 @@ export async function loadChat<T = unknown>(
   chatId: string,
   root: string[] = ["ai-sdk", "chats"],
 ): Promise<T[]> {
-  const it = await client.stateGet(root, chatId);
-  return it ? (it.value as { messages: T[] }).messages : [];
+  // A save that runs meanwhile replaces the head and drops the pieces this read follows: the
+  // head is read again (a piece missing under a head that has not changed is an error).
+  for (let attempt = 0; ; attempt++) {
+    const head = await stateHead(client, chatId, root);
+    if (!head) return [];
+    if (!head.gen) return (head.messages ?? []) as T[];
+    const out: T[] = [];
+    let complete = true;
+    for (let i = 0; i < (head.pieces ?? 0) && complete; i++) {
+      const it = await client.stateGet([...root, chatId], `${head.gen}-${i}`);
+      if (it) out.push(...((it.value as { messages: T[] }).messages ?? []));
+      else complete = false;
+    }
+    if (complete) return out;
+    if (attempt >= 3 || (await stateHead(client, chatId, root))?.gen === head.gen)
+      throw new Error(`a piece of chat ${chatId} is missing`);
+  }
 }
 
 export async function deleteChat(
@@ -153,4 +246,5 @@ export async function deleteChat(
   root: string[] = ["ai-sdk", "chats"],
 ): Promise<void> {
   await client.stateDelete(root, chatId);
+  await client.stateDelete([...root, chatId], undefined, true);
 }

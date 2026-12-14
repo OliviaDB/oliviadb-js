@@ -8,22 +8,119 @@ server releases).
 
 ## [Unreleased]
 
-### Fixed
+## [0.5.0] - 2026-12-14
 
-- `ReconnectingNativeClient` sent a write again when the server refused it (503, `retryable` false)
-  and then closed the connection. It now sends again only what the client itself reports as not
-  sent, or a refusal the server marks `retryable`.
-- Printing or serializing an `OliviaDbClient` (`util.inspect`, `JSON.stringify`) no longer shows
-  its token or API key.
-- A `caFile` that holds no PEM certificate is refused (`OliviaDbClient`, `NativeClient.connectTls`),
-  and `ca` or `caFile` together with a custom `fetch` is refused: the CA configures the client's own
-  https agent, which a custom `fetch` replaces.
+### Breaking
+
+- A unique `lookup` returns `LookupHit` (`path`, `record`, `root`) instead of the root alone. Migration: read
+  `hit.root` (or `hit.record`) where the root was used. Refs OliviaDB/oliviadb#150.
+- `NativeClient.aggEraseSubject(aggregate, subject, requestState?)` requires a second admin principal's
+  confirmation (the first call answers 202 with `request_state`). Migration: call again with the returned
+  `requestState` after another admin confirms.
+- Regenerate typed code with the 0.5.0 generator (`oliviadb codegen --lang ts`): models gain `path` and listings
+  use the profile's limit.
+
+### Added
+
+- Typed listing aggregates `db.sum`, `db.min`, and `db.max` (`db.sum(Note.all(), NoteFields.amount)`): `OrdField`
+  and `SumField` handles generated per stored field the profile shows (`sum` only for integer `bigint` and exact
+  `Decimal` fields, `undefined` when empty, pages combined at one `as_of` version). Refs OliviaDB/oliviadb#114.
+- Typed queries beyond keys (`native-protocol.md` 4.5, 4.6): `db.list(coll, { where })` and `db.count(coll, { where })`
+  with generated where types (`CanFilter`), and `db.lookupPage` / `db.lookupCount` on `Index.nameRange(..)` of a
+  non-unique index. Refs OliviaDB/oliviadb#114.
+- Observability, OpenTelemetry, `diagnostics_channel`, and lifecycle hooks (Refs OliviaDB/oliviadb#111):
+  - `traceparent` callback on `OliviaDbClient` and `NativeClient.observe`, `newTraceparent(sampled)`,
+    `otelTraceparent(api)` reading the active `@opentelemetry/api` context, `onRequest` accepting one hook or an
+    array of hooks, `RequestEvent.pathTemplate` / `pathTemplate(path)`, and `RequestEvent.outcomeUnknown`.
+  - `onRetry` (`RetryEvent` with `pathTemplate`, `attempt`, `error`, `waitMs`) and
+    `ReconnectingNativeClient.onReconnected(hook)` (`ReconnectEvent`).
+  - `diagnostics_channel` `oliviadb:request`: publishes a `RequestEvent` for every completed HTTP and native
+    request on Node.js with zero measurement overhead when nobody subscribes.
+- Optional fields: native protocol descriptor `presence` section (absent fields decode as `null`), generated
+  `T | null` models, and `{ set: { x: null } }` clearing an optional field (refusing `null` on required fields).
+  Refs OliviaDB/oliviadb#148.
+- Code-first schemas: `@olivia-db/client/schema` builder emits `.olv` text; `@olivia-db/client/schema/tools` and
+  `oliviadb-schema` plan it with `oliviadb schema plan`; `deployDev` provides opt-in
+  (`OLIVIADB_DEV_AUTO_DEPLOY=1`) development-only deploy refusing incompatible changes.
+- `@olivia-db/client/testing`: `OliviaDbContainer` for tests (schema, keys, TLS, `restartWith`, `cli`). Refs
+  OliviaDB/oliviadb#119.
+- `OliviaDbContainer.freshTenant` (a tenant of its own per test: a bearer JWT of the container's test issuer, no restart
+  or new key; `TenantSession` with `http`, `connect`, `loadNdjson`), `jwtClaims`, and an NDJSON fixture loader. Refs
+  OliviaDB/oliviadb#119.
+- `db.insertMany(coll, items, { chunk, concurrency, signal })`: chunked inserts (one transaction per chunk) with
+  per-node outcomes (`InsertedMany`, `ItemOutcome`). Refs OliviaDB/oliviadb#117.
+- `db.getMany(paths, { asOf, tree, each })` (`POST /v1/aggregates:batchGet`, native `BATCH_GET`, returning
+  `Batch` with per-path items/errors) and `db.listInclude(Account.all(), (a) => a.customer, Customer.of)`
+  (`{ page, targets, failed, get(ref) }`, compile-time read check via generated `of(ref)`). Refs
+  OliviaDB/oliviadb#116.
+- Paging, `for await` streams, and resumable backfills: `db.next(page)`, `db.listAll(coll, options, { signal })`,
+  `db.pages(coll, opts, { signal })` (pinned snapshot by default, or `{ snapshot: false }` with
+  `after: { next: stored }` for resumable backfills), `db.changes(paths, { from, limit, pollMs, signal })`, and
+  `watchStream` `AbortSignal` support. Refs OliviaDB/oliviadb#104, #105, #118.
+- `db.with({ signal, timeoutMs })` and per-request `RequestOptions` on `OliviaDbClient.request` and
+  `NativeClient` methods (aborted reads throw the signal reason without failover; aborted sent writes reject
+  with `OutcomeUnknownError`). Refs OliviaDB/oliviadb#109.
+- `db.put(coll, new)` and `t.put`: upsert in one transaction gated by `CanPut`, with `Written.op` and
+  `Written.ops` reporting `insert` or `update`. Refs OliviaDB/oliviadb#115.
+- `stringify(model)` and `jsonReplacer` for JSON serialisation of `bigint` fields, bytes, and references. Refs
+  OliviaDB/oliviadb#112.
+- Client-side constraint validation (`encodeFields`, `FieldDef.limit`, `checkLimit`) checking `string(n)`,
+  `decimal(p,s)`, integer ranges, and `bytes(n)` before sending (`InvalidRequestError`). Refs
+  OliviaDB/oliviadb#120.
+- `Written.resultsOmitted` for committed writes whose native reply exceeded `max_frame`. Refs
+  OliviaDB/oliviadb#171.
+- Typed tree reads (`Db.getCuts`, `Cut`, `cutsOf`, empty `after: { next: "" }`). Refs OliviaDB/oliviadb#15.
+- Typed DSL parity and conformance: model `path` and `X.node(model)`, `CollPath.grantLimit` client-side check,
+  `Txn.check`, `Txn.updateAs` / `Txn.insertBound`, `Bound.valueIn(written)`, `Written.values`, and the
+  specification's cross-language conformance cases (`conformance/value-text.json`). Refs OliviaDB/oliviadb#150.
+- `NativeClient.unref()` / `ref()`, `[Symbol.asyncDispose]` (`await using`), and `ReconnectingNativeClient.tls(...)`
+  with exponential reconnect back-off (50 ms doubling to 2 s). Refs OliviaDB/oliviadb#106.
+- Adapters: `@olivia-db/ai-sdk` `withOliviaDbMemory` remembers `streamText` exchanges (`wrapStream`) and chunks
+  `saveChat` / `loadChat` / `deleteChat` payloads over 256 K characters; `@olivia-db/mastra` storage retries
+  operations whose rows changed concurrently. Refs OliviaDB/oliviadb#167.
 
 ### Changed
 
-- `NativeClient.aggEraseSubject(aggregate, subject, requestState?)`: erasing a data subject needs
-  another admin principal's confirmation (the first call answers 202 with the `request_state` to
-  send back).
+- `SchemaMismatchError` on a node read with older generated code names the node
+  (`node Customer/C1/Account/A2: ...`), not only the type. Refs OliviaDB/oliviadb#85.
+- Dependency updates: updated `prettier` 3.10.2, `ai` 7.0.188, `@mastra/core` 1.87.0, and `@mastra/memory`
+  1.42.0 (holding `typescript` at 5.9.3 and `@types/node` at 22.20.7 for Node 22 and ESLint compatibility).
+
+### Fixed
+
+- Oversized HTTP requests with `ca` / `caFile` (own HTTPS agent): bodies over 64 K characters wait for
+  `100 Continue` so server refusals reject with HTTP 413 instead of `OutcomeUnknownError`, and an unsent write
+  on a server-closed keep-alive socket retries on a fresh connection. Refs OliviaDB/oliviadb#175.
+- `NativeClient.connectTcp` / `connectTls` reject with retryable `UnavailableError` on connect failure or
+  timeout (`timeoutMs`, default `CONNECT_TIMEOUT_MS` 30 s) and accept an `AbortSignal`. Refs
+  OliviaDB/oliviadb#106, #159.
+- HTTP client and typed layer import no Node.js built-ins at module load (`node:https`/`node:fs` loaded via
+  `process.getBuiltinModule` only for `ca`/`caFile`), enabling browser and edge bundling (Node.js 22.18+). Refs
+  OliviaDB/oliviadb#109.
+- Errors print with their own class name, and `DecodeError`, `SchemaMismatchError`, and `NativeProtocolError`
+  extend `OliviaDbError` (status 0).
+- Node reads leave child lists empty (`[]`) with `isTree: false` instead of `undefined`; `dsl.ts` documents
+  masked text fields. Refs OliviaDB/oliviadb#153.
+- Transactions are sealed when `Db.txn` sends them: late mutations throw `TxnClosedError`, and `Db.txn` refuses
+  to send while an un-awaited helper operation is still running; README documents
+  `@typescript-eslint/no-floating-promises`. Refs OliviaDB/oliviadb#107.
+- Native tree reads cut by `each` or tree limit no longer fail with protocol error P13 (`Rows.cuts` reads flag
+  bit 5 and populates tree JSON `next`). Refs OliviaDB/oliviadb#15, #84.
+- Code generated before an enum was widened reads known members and throws `SchemaMismatchError` (naming node,
+  field, member, and layout) only on nodes holding a new member. Refs OliviaDB/oliviadb#85.
+- `NativeClient` honours `max_frame` (local 413 without closing the shared connection) and `max_streams` (queues
+  in-flight requests instead of receiving 429) from `READY`. Refs OliviaDB/oliviadb#175, #176.
+- `OliviaDbClient` retries unfinished requests for `retryForMs` (default 15 s) as well as `retries` rounds,
+  whichever ends later, to cover failovers. Refs OliviaDB/oliviadb#158.
+- `ReconnectingNativeClient` retries only unsent requests or refusals marked `retryable` (no longer re-sending
+  a write after a non-retryable 503 followed by connection close).
+
+### Security
+
+- Printing or serializing an `OliviaDbClient` (`util.inspect`, `JSON.stringify`) no longer exposes its token or
+  API key.
+- A `caFile` without a PEM certificate is refused (`OliviaDbClient`, `NativeClient.connectTls`), and passing `ca`
+  or `caFile` alongside a custom `fetch` is refused.
 
 ## [0.4.0] - 2026-12-10
 

@@ -1,7 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
  * Client for OliviaDB's network API (spec/oliviadb-api.openapi.json): agent memory and layer-1
- * reads over HTTPS. Uses the platform's fetch (Node 18+, Deno, Bun, browsers, edge).
+ * reads over HTTPS. Uses the platform's `fetch` (Node.js 22.18+, Deno, Bun, browsers, edge: this
+ * module imports no Node.js built-in at load time). `ca` and `caFile` (a server with a certificate of
+ * its own) need `node:https` and `node:fs`, which Node.js, Deno and Bun have; in a browser or an edge
+ * runtime give a `fetch` of your own instead. The native client (`@olivia-db/client/native`) is
+ * Node.js only.
  *
  *   const oliviadb = new OliviaDbClient({ baseUrl: "https://oliviadb.example:8443", token });
  *   await oliviadb.remember({ thread: "t1", text: "Ann works at Acme.", step_id: "s1",
@@ -18,8 +22,9 @@
  */
 
 import { readCaFile } from "./pem.ts";
-import https from "node:https";
-import { Readable } from "node:stream";
+import type https from "node:https";
+import type { Readable as ReadableType } from "node:stream";
+import { builtin } from "./builtin.ts";
 import { trimEndChar } from "./text.ts";
 
 export type Json = Record<string, unknown>;
@@ -95,6 +100,15 @@ export interface StatePage<T> {
   next: string | null;
 }
 
+/** Per-request limits (`Db.with`, and the `o` argument of `request`): the caller's `signal` ends the
+ *  wait (a read throws the signal's reason; a write that was already sent is an
+ *  {@link OutcomeUnknownError}: it may have been applied) and `timeoutMs` replaces the client's
+ *  timeout for the request (0: none). */
+export interface RequestOptions {
+  signal?: AbortSignal;
+  timeoutMs?: number;
+}
+
 /**
  * The items of every page, passing each page's `next` as `after` to `fetch`. A full page
  * without `next` comes from a server that does not page with cursors: refused, since the
@@ -135,7 +149,20 @@ export interface ClientOptions {
   /** API key (development, Mem0-style clients). */
   apiKey?: string;
   retries?: number;
-  traceparent?: string;
+  /** How long, in milliseconds, a request that was not done is tried again (default
+   *  `RETRY_FOR_MS`, 15 s), in addition to `retries` rounds of the nodes: it is given up when
+   *  both are used up. A failover of a pair takes 5.7 s with the server's defaults. 0 leaves the
+   *  count alone. */
+  retryForMs?: number;
+  /** A W3C `traceparent` sent with every request, or a function asked for each request (the
+   *  current span's context of a tracer; `undefined`: that request carries none), so that the
+   *  server's spans are children of the caller's (OliviaDB/oliviadb#111). */
+  traceparent?: TraceparentSource;
+  /** Told of each call when it ends: for logs, metrics and spans. The retries of one call are one
+   *  event. An exception it throws is swallowed (a hook cannot fail a request). */
+  onRequest?: RequestHook;
+  /** Told each time a request is sent again, before the wait (OliviaDB/oliviadb#111). */
+  onRetry?: RetryHook;
   fetch?: typeof fetch;
   /** How long one exchange may take (default 30 s): a request that passes it is given up. A
    *  write that was sent is then {@link OutcomeUnknownError}; a read goes to the next node, or
@@ -148,7 +175,11 @@ export interface ClientOptions {
   caFile?: string;
 }
 
+/** The default of `retryForMs`: longer than a failover takes (5.7 s measured). */
+export const RETRY_FOR_MS = 15_000;
+
 export class OliviaDbError extends Error {
+  override readonly name: string = "OliviaDbError";
   readonly status: number;
   readonly type: string;
   readonly detail: string;
@@ -231,20 +262,33 @@ export class OliviaDbError extends Error {
 }
 
 /** 404: no such node, index entry or route. */
-export class NotFoundError extends OliviaDbError {}
+export class NotFoundError extends OliviaDbError {
+  override readonly name: string = "NotFoundError";
+}
 /** 409: the node exists already, a unique index holds the key, a reference blocks the delete. */
-export class ConflictError extends OliviaDbError {}
+export class ConflictError extends OliviaDbError {
+  override readonly name: string = "ConflictError";
+}
 /** 412: the node changed since the version the write named (`expected_version`). */
-export class PreconditionFailedError extends OliviaDbError {}
+export class PreconditionFailedError extends OliviaDbError {
+  override readonly name: string = "PreconditionFailedError";
+}
 /** 403: no grant covers the request. */
-export class ForbiddenError extends OliviaDbError {}
+export class ForbiddenError extends OliviaDbError {
+  override readonly name: string = "ForbiddenError";
+}
 /** 400 or 422: the request is not valid. */
-export class InvalidRequestError extends OliviaDbError {}
+export class InvalidRequestError extends OliviaDbError {
+  override readonly name: string = "InvalidRequestError";
+}
 /** 429 or 503, or a request that never left (no connection): not done, sending it again is safe. */
-export class UnavailableError extends OliviaDbError {}
+export class UnavailableError extends OliviaDbError {
+  override readonly name: string = "UnavailableError";
+}
 /** 504, or a write that was sent and whose answer did not come (timeout, connection lost): it may
  *  or may not have been applied. Read before sending it again. */
 export class OutcomeUnknownError extends OliviaDbError {
+  override readonly name: string = "OutcomeUnknownError";
   /** The version the write is in on the node that answered, when the server said. */
   get version(): bigint | undefined {
     const v = this.problem.version;
@@ -268,39 +312,313 @@ function notSent(err: unknown): boolean {
   );
 }
 
-/** A `fetch` over `node:https` with its own agent (its CA): what `ca` and `caFile` use. It makes
- *  the requests the client makes: a method, headers, a string body, a signal. */
-function httpsFetch(agent: https.Agent): typeof fetch {
-  return (input: string | URL | Request, init: RequestInit = {}) =>
-    new Promise<Response>((resolve, reject) => {
-      const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
-      const headers: Record<string, string> = {};
-      new Headers(init.headers).forEach((v, k) => (headers[k] = v));
-      const req = https.request(
-        url,
-        { method: init.method ?? "GET", headers, agent, signal: init.signal ?? undefined },
-        (res) => {
-          const h = new Headers();
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (Array.isArray(v)) v.forEach((x) => h.append(k, x));
-            else if (v !== undefined) h.set(k, v);
+/** Bodies above this length are sent after the server's `100 Continue` (or its refusal). */
+const EXPECT_CONTINUE_CHARS = 64 * 1024;
+
+/** A `fetch` over `node:https` (`node:http` for an `http:` URL), with the given agent (its CA: what `ca`
+ *  and `caFile` use) or the default one. It makes the requests the client makes: a method, headers,
+ *  a string body, a signal. */
+function httpsFetch(agent?: https.Agent): typeof fetch {
+  const https = builtin<typeof import("node:https")>("https");
+  const http = builtin<typeof import("node:http")>("http");
+  const Readable = builtin<{ Readable: typeof ReadableType }>("stream").Readable;
+  return (input: string | URL | Request, init: RequestInit = {}) => {
+    const url = new URL(typeof input === "string" || input instanceof URL ? input : input.url);
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((v, k) => (headers[k] = v));
+    const body = typeof init.body === "string" ? init.body : undefined;
+    const large = body !== undefined && body.length > EXPECT_CONTINUE_CHARS;
+    // The length is announced with the headers (the body follows the go-ahead): without it the
+    // body goes out chunked, the server cannot see that it is over its limit before it reads it,
+    // and it answers `100 Continue` first (#175).
+    if (body !== undefined && !("content-length" in headers))
+      headers["content-length"] = String(new TextEncoder().encode(body).length);
+    /** One try. */
+    const attempt = (): Promise<Response> =>
+      new Promise<Response>((resolve, reject) => {
+        const req = (url.protocol === "http:" ? http : https).request(
+          url,
+          {
+            method: init.method ?? "GET",
+            headers,
+            agent: url.protocol === "http:" ? undefined : agent,
+            signal: init.signal ?? undefined,
+          },
+          (res) => {
+            const h = new Headers();
+            for (const [k, v] of Object.entries(res.headers)) {
+              if (Array.isArray(v)) v.forEach((x) => h.append(k, x));
+              else if (v !== undefined) h.set(k, v);
+            }
+            const noBody = res.statusCode === 204 || res.statusCode === 304;
+            resolve(
+              new Response(noBody ? null : (Readable.toWeb(res) as ReadableStream<Uint8Array>), {
+                status: res.statusCode ?? 0,
+                headers: h,
+              }),
+            );
+          },
+        );
+        let bodyWritten = !large;
+        req.on("error", (e: NodeJS.ErrnoException) => {
+          // A kept connection that the server closed after its last answer (a 413 it did not read
+          // the body for, from a server that did not say `connection: close`) fails the next
+          // request's headers with EPIPE or ECONNRESET. Nothing of this request had been
+          // delivered (its body waits for the server's go-ahead), so it is sent again, once, on a
+          // new connection.
+          if (large && !bodyWritten && req.reusedSocket && (e.code === "EPIPE" || e.code === "ECONNRESET")) {
+            reject(new StaleConnection(e));
+          } else {
+            reject(e);
           }
-          const noBody = res.statusCode === 204 || res.statusCode === 304;
-          resolve(
-            new Response(noBody ? null : (Readable.toWeb(res) as ReadableStream<Uint8Array>), {
-              status: res.statusCode ?? 0,
-              headers: h,
-            }),
-          );
-        },
-      );
-      req.on("error", reject);
-      req.end(typeof init.body === "string" ? init.body : undefined);
-    });
+        });
+        if (large) {
+          // A large body waits for the server's go-ahead (RFC 9110, 10.1.1): a server that refuses
+          // it (413) answers instead, and that answer is read. Sent blind, the server's close would
+          // surface as EPIPE, reported as "may have been applied". A server that says nothing
+          // gets the body after a second.
+          req.setHeader("expect", "100-continue");
+          let sent = false;
+          const go = () => {
+            if (sent) return;
+            sent = true;
+            clearTimeout(timer);
+            bodyWritten = true;
+            req.end(body);
+          };
+          const timer = setTimeout(go, 1000);
+          req.once("continue", go);
+          req.once("response", () => {
+            sent = true;
+            clearTimeout(timer);
+          });
+          req.once("error", () => clearTimeout(timer));
+          req.flushHeaders();
+          return;
+        }
+        req.end(body);
+      });
+    // A few kept connections may have been closed together: each is dropped by the failure.
+    const tries = async (left: number): Promise<Response> => {
+      try {
+        return await attempt();
+      } catch (e) {
+        if (!(e instanceof StaleConnection)) throw e;
+        if (left > 0) return tries(left - 1);
+        throw e.original;
+      }
+    };
+    return tries(3);
+  };
+}
+
+/** @internal A try that failed before anything of the request reached the server, on a kept connection. */
+class StaleConnection extends Error {
+  readonly original: unknown;
+  constructor(original: unknown) {
+    super("stale connection");
+    this.original = original;
+  }
 }
 
 function clean(o: object): Json {
   return Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
+}
+
+/** What a request did, given to the `onRequest` hook of a client when the call ends
+ *  (OliviaDB/oliviadb#111). `status` is the HTTP status of the answer (200 for a native answer that
+ *  carried rows), `error` the {@link OliviaDbError} it ended with, if any (`status` is then the
+ *  error's; 0 when the error has none). `traceparent` is the W3C Trace Context header the request
+ *  carried, the one the server's own spans are children of. */
+export interface RequestEvent {
+  protocol: "http" | "native";
+  /** The HTTP method, or the native route's name (`GET`, `TXN`, `BATCH_GET`...). */
+  method: string;
+  path: string;
+  status: number;
+  durationMs: number;
+  traceparent?: string;
+  error?: OliviaDbError;
+  /** The path without its keys (`/Customer/{key}`): what a span name or a metric label may carry
+   *  (a key can be personal data). Set when the event is delivered; see {@link pathTemplate}. */
+  pathTemplate?: string;
+  /** The write was sent and its answer did not come: read before sending it again. */
+  outcomeUnknown?: boolean;
+}
+
+/** One hook, or several: each hears every request in order (OliviaDB/oliviadb#111). */
+export type RequestHook = ((e: RequestEvent) => void) | readonly ((e: RequestEvent) => void)[];
+
+/** A request that was not done and is sent again (OliviaDB/oliviadb#111): a node that answered
+ *  `retryable: true`, a node that could not be reached, a read that got no answer. A write that was
+ *  sent and got no answer is not retried: it ends as {@link OutcomeUnknownError}, no event. */
+export interface RetryEvent {
+  protocol: "http" | "native";
+  method: string;
+  path: string;
+  /** The attempt that failed, from 1. */
+  attempt: number;
+  /** Why it is sent again. */
+  error: OliviaDbError;
+  /** How long the client waits before the next attempt, in milliseconds (0: another node at once). */
+  waitMs: number;
+  /** The path without its keys, see {@link pathTemplate}. */
+  pathTemplate: string;
+}
+
+/** A native connection made again, or an attempt to that failed (OliviaDB/oliviadb#111). */
+export interface ReconnectEvent {
+  /** The connects that failed in a row before this one. */
+  failures: number;
+  /** Absent: connected. Else why this connect failed (the call that wanted it throws it). */
+  error?: OliviaDbError;
+}
+
+/** One hook, or several, each heard in order. */
+export type RetryHook = ((e: RetryEvent) => void) | readonly ((e: RetryEvent) => void)[];
+export type ReconnectHook = ((e: ReconnectEvent) => void) | readonly ((e: ReconnectEvent) => void)[];
+
+/** @internal Tell one hook or several; what they throw is dropped. */
+export function tell<E>(hook: ((e: E) => void) | readonly ((e: E) => void)[] | undefined, ev: E): void {
+  if (!hook) return;
+  for (const h of typeof hook === "function" ? [hook] : hook) {
+    try {
+      h(ev);
+    } catch {
+      // a hook cannot fail a request, nor keep another from hearing it
+    }
+  }
+}
+
+/** A `traceparent` source for the current OpenTelemetry context (OliviaDB/oliviadb#111), given the
+ *  `@opentelemetry/api` module: `traceparent: otelTraceparent(await import("@opentelemetry/api"))`.
+ *  The configured propagator writes the active context (W3C Trace Context by default), so the
+ *  server's spans are children of the caller's current span; no header when there is no valid span. */
+export function otelTraceparent(api: {
+  context: { active(): unknown };
+  propagation: { inject(context: never, carrier: Record<string, string>): void };
+}): () => string | undefined {
+  return () => {
+    const carrier: Record<string, string> = {};
+    api.propagation.inject(api.context.active() as never, carrier);
+    return carrier.traceparent;
+  };
+}
+
+const FIXED_ROUTES = new Set([
+  "memory",
+  "state",
+  "txn",
+  "layouts",
+  "lookup",
+  "search",
+  "changes",
+  "watch",
+  "admin",
+  "data",
+]);
+
+/** A request path without its keys (OliviaDB/oliviadb#111): in an aggregate path
+ *  (`/v1/aggregates/Customer/C1/Account/A2`, or a native request's `/Customer/C1`) the type names
+ *  stay and each key becomes `{key}`; of any other route the first two segments stay and the rest is
+ *  `{...}`. The query string is dropped. */
+export function pathTemplate(path: string): string {
+  const parts = path
+    .split("?")[0]
+    .split("/")
+    .filter((x) => x !== "");
+  let head: string[] = [];
+  let rest = parts;
+  if (parts[0] === "v1" && parts[1] === "aggregates") {
+    head = ["v1", "aggregates"];
+    rest = parts.slice(2);
+  } else if (parts[0] === "v1") {
+    const keep = parts.length > 2 && parts[1] === "lookup" ? parts.slice(0, 3) : parts.slice(0, 2);
+    return "/" + (parts.length > keep.length ? [...keep, "{...}"] : keep).join("/");
+  } else if (FIXED_ROUTES.has(parts[0] ?? "")) {
+    return "/" + (parts.length > 1 ? [parts[0], "{...}"] : [parts[0]]).join("/");
+  }
+  return "/" + [...head, ...rest.map((x, i) => (i % 2 === 0 ? x : "{key}"))].join("/");
+}
+
+/** A `traceparent` string, or a function asked for each request (`undefined`: none). */
+export type TraceparentSource = string | (() => string | undefined);
+
+/** @internal The value for one request. A throwing function means no header. */
+export function traceparentOf(s: TraceparentSource | undefined): string | undefined {
+  if (typeof s !== "function") return s;
+  try {
+    return s() || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface DiagChannel {
+  readonly hasSubscribers: boolean;
+  publish(message: unknown): void;
+}
+
+let diagChannel: DiagChannel | null | undefined;
+
+/** The `node:diagnostics_channel` channel `oliviadb:request`, where Node has the module (a
+ *  browser does not): every request that ends is published to it as a {@link RequestEvent}
+ *  (OliviaDB/oliviadb#111), so APM tools and `diagnostics_channel.subscribe` see requests without
+ *  a hook set on the client. */
+function diag(): DiagChannel | null {
+  if (diagChannel === undefined) {
+    try {
+      const proc = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+      const m = proc?.getBuiltinModule?.("node:diagnostics_channel") as
+        { channel(name: string): DiagChannel } | undefined;
+      diagChannel = m ? m.channel("oliviadb:request") : null;
+    } catch {
+      diagChannel = null;
+    }
+  }
+  return diagChannel;
+}
+
+/** @internal Whether a request is reported to anyone: a hook, or a subscriber of the channel. */
+export function reported(hook: RequestHook | undefined): boolean {
+  return (hook !== undefined && !(Array.isArray(hook) && hook.length === 0)) || diag()?.hasSubscribers === true;
+}
+
+/** @internal Tell the hook and the channel; what they throw is dropped. */
+export function emit(hook: RequestHook | undefined, ev: RequestEvent): void {
+  const e: RequestEvent = {
+    ...ev,
+    pathTemplate: pathTemplate(ev.path),
+    outcomeUnknown: ev.error instanceof OutcomeUnknownError,
+  };
+  const ch = diag();
+  if (ch?.hasSubscribers) {
+    try {
+      ch.publish(e);
+    } catch {
+      // a subscriber cannot fail a request
+    }
+  }
+  if (!hook) return;
+  for (const h of typeof hook === "function" ? [hook] : hook) {
+    try {
+      h(e);
+    } catch {
+      // a hook cannot fail a request, nor keep another from hearing it
+    }
+  }
+}
+
+/** A fresh W3C `traceparent` (`00-<trace id>-<parent id>-<flags>`, W3C Trace Context 3.2): a random
+ *  16-byte trace id and 8-byte parent id, never all zero. `sampled` sets the flag that asks the
+ *  server to record the trace. */
+export function newTraceparent(sampled = false): string {
+  const hex = (n: number): string => {
+    const b = globalThis.crypto.getRandomValues(new Uint8Array(n));
+    if (b.every((x) => x === 0)) b[n - 1] = 1;
+    return Array.from(b, (x) => x.toString(16).padStart(2, "0")).join("");
+  };
+  return `00-${hex(16)}-${hex(8)}-${sampled ? "01" : "00"}`;
 }
 
 export class OliviaDbClient {
@@ -309,8 +627,13 @@ export class OliviaDbClient {
   /** The credential; a private field, so that printing or serializing the client never shows it. */
   readonly #auth: string;
   private readonly retries: number;
-  private readonly traceparent?: string;
+  private readonly retryForMs: number;
+  private readonly traceparent?: TraceparentSource;
+  private readonly onRequest?: RequestHook;
+  private readonly onRetry?: RetryHook;
   private readonly f: typeof fetch;
+  /** The request function of a large body when `f` is the runtime's `fetch`: see {@link httpsFetch}. */
+  private readonly fLarge?: typeof fetch;
   private readonly timeoutMs: number;
   private readonly agent?: https.Agent;
   private closed = false;
@@ -321,7 +644,10 @@ export class OliviaDbClient {
     if (this.bases.length === 0) throw new Error("no base URL");
     this.#auth = o.token !== undefined ? `Bearer ${o.token}` : `Token ${o.apiKey}`;
     this.retries = o.retries ?? 3;
+    this.retryForMs = o.retryForMs ?? RETRY_FOR_MS;
     this.traceparent = o.traceparent;
+    this.onRequest = o.onRequest;
+    this.onRetry = o.onRetry;
     this.timeoutMs = o.timeoutMs ?? 30_000;
     if (o.fetch !== undefined && (o.ca !== undefined || o.caFile !== undefined))
       throw new Error(
@@ -329,10 +655,20 @@ export class OliviaDbClient {
       );
     const ca = o.ca ?? (o.caFile !== undefined ? readCaFile(o.caFile) : undefined);
     if (ca !== undefined && o.fetch === undefined) {
-      this.agent = new https.Agent({ ca, keepAlive: true });
+      this.agent = new (builtin<typeof import("node:https")>("https").Agent)({ ca, keepAlive: true });
       this.f = httpsFetch(this.agent);
     } else {
       this.f = o.fetch ?? fetch;
+      if (o.fetch === undefined) {
+        // `fetch` (undici) writes a large body without waiting for the server: a server that
+        // refuses it (413) and closes the connection resets that write, and the refusal is lost
+        // ("outcome unknown", #175). Large bodies go through the Expect: 100-continue path.
+        try {
+          this.fLarge = httpsFetch();
+        } catch {
+          // no node:http here (a browser, an edge runtime): fetch for everything
+        }
+      }
     }
   }
 
@@ -348,10 +684,15 @@ export class OliviaDbClient {
     this.close();
   }
 
-  private headers(extra?: Record<string, string>): Record<string, string> {
+  private headers(extra?: Record<string, string>, tp?: string): Record<string, string> {
     const h: Record<string, string> = { authorization: this.#auth, accept: "application/json", ...extra };
-    if (this.traceparent) h.traceparent = this.traceparent;
+    if (tp) h.traceparent = tp;
     return h;
+  }
+
+  private retrying(method: string, path: string, attempt: number, error: OliviaDbError, waitMs: number): void {
+    if (this.onRetry)
+      tell(this.onRetry, { protocol: "http", method, path, attempt, error, waitMs, pathTemplate: pathTemplate(path) });
   }
 
   private get base(): string {
@@ -379,28 +720,75 @@ export class OliviaDbClient {
     body?: object,
     extra?: Record<string, string>,
     resend = method === "GET",
+    o?: RequestOptions,
+  ): Promise<{ status: number; text: string }> {
+    const tp = traceparentOf(this.traceparent);
+    if (!reported(this.onRequest)) return this.sendWith(tp, method, path, body, extra, resend, o);
+    const t0 = performance.now();
+    let status = 0;
+    let error: OliviaDbError | undefined;
+    try {
+      const r = await this.sendWith(tp, method, path, body, extra, resend, o);
+      status = r.status;
+      return r;
+    } catch (e) {
+      if (e instanceof OliviaDbError) {
+        error = e;
+        status = e.status;
+      }
+      throw e;
+    } finally {
+      emit(this.onRequest, {
+        protocol: "http",
+        method,
+        path,
+        status,
+        durationMs: performance.now() - t0,
+        traceparent: tp,
+        error,
+      });
+    }
+  }
+
+  private async sendWith(
+    tp: string | undefined,
+    method: string,
+    path: string,
+    body?: object,
+    extra?: Record<string, string>,
+    resend = method === "GET",
+    o?: RequestOptions,
   ): Promise<{ status: number; text: string }> {
     if (this.closed) throw transportError("unavailable", "the client is closed", undefined);
+    o?.signal?.throwIfAborted();
+    const limit = o?.timeoutMs ?? this.timeoutMs;
+    // A fresh timeout for each attempt (the caller's signal spans them all).
+    const attemptSignal = (): AbortSignal | undefined => {
+      const signals = [...(limit > 0 ? [AbortSignal.timeout(limit)] : []), ...(o?.signal ? [o.signal] : [])];
+      return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
+    };
     const n = this.bases.length;
     // With several nodes every one gets its turn before the retries run out.
     const budget = this.retries * n;
+    const deadline = Date.now() + this.retryForMs;
     for (let attempt = 0; ;) {
-      const h = this.headers(body ? { "content-type": "application/json", ...extra } : extra);
+      // Failing over takes seconds: a count of attempts alone gave up before it was done.
+      const mayRetry = attempt < budget || Date.now() < deadline;
+      const h = this.headers(body ? { "content-type": "application/json", ...extra } : extra, tp);
       let r: Response;
       let text: string;
       try {
-        r = await this.f(this.base + path, {
-          method,
-          headers: h,
-          body: body
-            ? JSON.stringify(clean(body), (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v))
-            : undefined,
-          signal: this.timeoutMs > 0 ? AbortSignal.timeout(this.timeoutMs) : undefined,
-        });
+        const payload = body
+          ? JSON.stringify(clean(body), (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v))
+          : undefined;
+        const f = payload !== undefined && payload.length > EXPECT_CONTINUE_CHARS && this.fLarge ? this.fLarge : this.f;
+        r = await f(this.base + path, { method, headers: h, body: payload, signal: attemptSignal() });
         text = await r.text();
       } catch (err) {
         const sent = !notSent(err);
         const why = err instanceof Error ? err.message : String(err);
+        // The caller gave up: no retry, and a read ends with the caller's own reason.
+        if (o?.signal?.aborted && !(sent && !resend)) throw o.signal.reason;
         if (sent && !resend) {
           throw transportError(
             "outcome-unknown",
@@ -410,12 +798,14 @@ export class OliviaDbClient {
         }
         // A node that is down, or a read that got no answer: the next node (only when there is
         // another).
-        if (n === 1 || attempt >= budget) {
+        if (n === 1 || !mayRetry) {
           throw transportError("unavailable", `${method} ${path}: ${why}`, err);
         }
         attempt++;
         this.next(null);
-        if (attempt % n === 0) await new Promise((res) => setTimeout(res, 200 * attempt));
+        const waitMs = attempt % n === 0 ? 200 * attempt : 0;
+        this.retrying(method, path, attempt, transportError("unavailable", `${method} ${path}: ${why}`, err), waitMs);
+        if (waitMs) await new Promise((res) => setTimeout(res, waitMs));
         continue;
       }
       if (r.ok) return { status: r.status, text };
@@ -426,15 +816,16 @@ export class OliviaDbClient {
         p = { type: "about:blank", detail: text, retryable: false };
       }
       const e = OliviaDbError.of(r.status, p);
-      if (e.retryable && attempt < budget) {
+      if (e.retryable && mayRetry) {
         attempt++;
         this.next(r.headers.get("oliviadb-primary"));
         // A move to another node is tried at once; the same node after its Retry-After.
-        if (n === 1 || attempt % n === 0) {
-          await new Promise((res) =>
-            setTimeout(res, 1000 * Number(r.headers.get("retry-after") ?? 1) * Math.max(1, Math.floor(attempt / n))),
-          );
-        }
+        const waitMs =
+          n === 1 || attempt % n === 0
+            ? Math.max(100, 1000 * Number(r.headers.get("retry-after") ?? 1) * Math.max(1, Math.floor(attempt / n)))
+            : 0;
+        this.retrying(method, path, attempt, e, waitMs);
+        if (waitMs) await new Promise((res) => setTimeout(res, waitMs));
         continue;
       }
       throw e;
@@ -447,8 +838,9 @@ export class OliviaDbClient {
     body?: object,
     extra?: Record<string, string>,
     resend?: boolean,
+    o?: RequestOptions,
   ): Promise<T> {
-    const r = await this.send(method, path, body, extra, resend);
+    const r = await this.send(method, path, body, extra, resend, o);
     const t = r.text;
     return (t ? JSON.parse(t) : {}) as T;
   }
@@ -458,8 +850,14 @@ export class OliviaDbClient {
    * answer's JSON; a failure throws OliviaDbError after the client's retries and failover.
    * The typed models and queries (`@olivia-db/client/dsl`) send their requests through it.
    */
-  request<T = Json>(method: string, path: string, body?: object): Promise<T> {
-    return this.json<T>(method, path, body);
+  request<T = Json>(method: string, path: string, body?: object, o?: RequestOptions): Promise<T> {
+    return this.json<T>(method, path, body, undefined, undefined, o);
+  }
+
+  /** A route that reads with a POST (`/v1/aggregates:batchGet`): like `request`, but a request
+   *  that was sent and got no answer is sent again, as a GET would be. */
+  requestRead<T = Json>(path: string, body: object, o?: RequestOptions): Promise<T> {
+    return this.json<T>("POST", path, body, undefined, true, o);
   }
 
   remember(a: RememberArgs): Promise<Json> {
@@ -718,7 +1116,7 @@ export class OliviaDbClient {
     const extra: Record<string, string> = { accept: "text/event-stream" };
     if (o.lastEventId !== undefined) extra["last-event-id"] = o.lastEventId;
     const r = await this.f(this.base + `/v1/watches/${encodeURIComponent(id)}/events`, {
-      headers: this.headers(extra),
+      headers: this.headers(extra, traceparentOf(this.traceparent)),
       signal: o.signal,
     });
     if (!r.ok || !r.body) throw OliviaDbError.of(r.status, (await r.json().catch(() => ({}))) as Json);

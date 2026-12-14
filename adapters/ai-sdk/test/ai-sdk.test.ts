@@ -5,9 +5,9 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { OliviaDbClient } from "@olivia-db/client";
-import { generateText, stepCountIs } from "ai";
+import { generateText, stepCountIs, streamText } from "ai";
 import { MockLanguageModelV4 } from "ai/test";
-import { deleteChat, oliviaDbMemoryTools, loadChat, saveChat } from "../src/index.ts";
+import { deleteChat, oliviaDbMemoryTools, loadChat, saveChat, withOliviaDbMemory } from "../src/index.ts";
 import { ask } from "../examples/agent.ts";
 
 const url = process.env.OLIVIADB_SERVER_URL;
@@ -110,4 +110,65 @@ test("chat persistence: UI messages saved, loaded by a new client, deleted", { s
   assert.deepEqual(await loadChat(client(), id, root), msgs);
   await deleteChat(client(), id, root);
   assert.deepEqual(await loadChat(client(), id, root), []);
+});
+
+test(
+  "chat persistence: a chat over the 1 MiB document limit is kept in pieces and replaced whole",
+  { skip },
+  async () => {
+    const id = randomUUID();
+    const root = ["ai-sdk-test", randomUUID()];
+    const big = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        id: `m${i}`,
+        role: i % 2 ? "assistant" : "user",
+        parts: [{ type: "text", text: "x".repeat(100_000) }],
+      }));
+    await saveChat(client(), id, big(14), root); // 1.4 MB: 413 as one document
+    assert.deepEqual(await loadChat(client(), id, root), big(14));
+    await saveChat(client(), id, big(8), root); // replaced: the pieces of the first save are gone
+    assert.deepEqual(await loadChat(client(), id, root), big(8));
+    await saveChat(client(), id, big(1), root); // small again: one document, no pieces left
+    assert.deepEqual(await loadChat(client(), id, root), big(1));
+    assert.deepEqual(await client().stateList([...root, id]), []);
+    await saveChat(client(), id, big(14), root);
+    await deleteChat(client(), id, root);
+    assert.deepEqual(await loadChat(client(), id, root), []);
+    assert.deepEqual(await client().stateList([...root, id]), []);
+  },
+);
+
+test("memory middleware: an exchange made with streamText is remembered too", { skip }, async () => {
+  const thread = `t-${randomUUID()}`;
+  const prompts: any[] = [];
+  const usageV = usage;
+  const stream = (text: string) => ({
+    stream: new ReadableStream({
+      start(c) {
+        c.enqueue({ type: "stream-start", warnings: [] });
+        c.enqueue({ type: "text-start", id: "t" });
+        for (const w of text.split(" ")) c.enqueue({ type: "text-delta", id: "t", delta: w + " " });
+        c.enqueue({ type: "text-end", id: "t" });
+        c.enqueue({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: usageV });
+        c.close();
+      },
+    }),
+  });
+  const model = new MockLanguageModelV4({
+    doStream: async (opts: any) => {
+      prompts.push(opts.prompt);
+      return stream(prompts.length === 1 ? "Noted, order 7781." : "It is 7781.");
+    },
+  });
+  const wrapped = withOliviaDbMemory(model, { client: client(), thread });
+  const r1 = streamText({ model: wrapped, prompt: "My order number is 7781." });
+  assert.equal((await r1.text).trim(), "Noted, order 7781.");
+  // The exchange is stored when the stream ends; the second call recalls it.
+  const r2 = streamText({ model: wrapped, prompt: "What is my order number?" });
+  await r2.text;
+  const system = prompts[1]
+    .filter((m: any) => m.role === "system")
+    .map((m: any) => m.content)
+    .join("\n");
+  assert.match(system, /7781/);
 });

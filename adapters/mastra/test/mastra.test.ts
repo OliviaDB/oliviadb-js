@@ -100,6 +100,25 @@ test("storage domain: includes with context, resources, conflicts", { skip }, as
   assert.equal((await s.getThreadById({ threadId: "t1" }))?.title, "changed elsewhere");
 });
 
+test("parallel saveMessages from several storage objects all land (a conflict is retried)", { skip }, async () => {
+  // OliviaDB/oliviadb#167: 4 of 10 parallel saves into one thread got OliviaDbConflictError.
+  const root = ["mastra-retry", randomUUID()];
+  const now = new Date();
+  await new OliviaDBMemoryStorage(client(), root).saveThread({
+    thread: { id: "t1", resourceId: "u1", title: "a", createdAt: now, updatedAt: now, metadata: {} },
+  });
+  const n = 10;
+  await Promise.all(
+    Array.from({ length: n }, (_, i) =>
+      new OliviaDBMemoryStorage(client(), root).saveMessages({
+        messages: [text(`p${i}`, "t1", "u1", "user", `parallel ${i}`, Date.now() + i)],
+      }),
+    ),
+  );
+  const got = await new OliviaDBMemoryStorage(client(), root).listMessages({ threadId: "t1", perPage: false });
+  assert.deepEqual(got.messages.map((m: any) => m.id).sort(), Array.from({ length: n }, (_, i) => `p${i}`).sort());
+});
+
 test("more rows than a page of the server, read back by a new instance", { skip }, async () => {
   // 2,500 messages: more than a page of the server holds (1000, spec server-limits.md 9).
   const root = ["mastra-many", randomUUID()];

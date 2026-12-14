@@ -76,6 +76,11 @@ test("watch events", { skip }, async () => {
 
 test("erasure needs a confirmation", { skip }, async () => {
   const admin = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_ADMIN_KEY });
+  // The subject must be one the store holds: an unknown one is a 404 at this first step, before
+  // another administrator is asked (core issue 161; spec/memory-index.md, Erasure).
+  await assert.rejects(admin.eraseSubject("Nobody"), (e: unknown) => e instanceof OliviaDbError && e.status === 404);
+  const oliviadb = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
+  await oliviadb.remember({ thread: "ts", text: "Nobody was here.", step_id: "ts-erase", entities: ["Nobody"] });
   const r = await admin.eraseSubject("Nobody");
   assert.ok((r.input_required as { confirm: { params: { url: string } } }).confirm.params.url);
   await assert.rejects(

@@ -7,7 +7,7 @@
  * agent state, one document per row. Each operation loads the tables from OliviaDB, runs Mastra's
  * code, and writes the rows it changed back with compare-and-set on their versions, so
  * several processes share one memory and a concurrent change is reported, not lost
- * (`OliviaDbConflictError`, retry the call). Observational memory and run fencing are not kept
+ * (`OliviaDbConflictError`, after a few retries of the whole operation on fresh rows). Observational memory and run fencing are not kept
  * in OliviaDB and are reported as unsupported.
  *
  *   const storage = new MastraCompositeStore({ id: "oliviadb", domains: { memory: new OliviaDBMemoryStorage(client) } });
@@ -20,6 +20,8 @@ import { InMemoryDB, InMemoryMemory } from "@mastra/core/storage";
 const TABLES = ["threads", "messages", "resources"] as const;
 type Table = (typeof TABLES)[number];
 type Row = Record<string, unknown>;
+/** How often an operation is tried when another process keeps changing its rows. */
+const MAX_ATTEMPTS = 12;
 const DATE_FIELDS = ["createdAt", "updatedAt"];
 
 const METHODS = [
@@ -74,16 +76,25 @@ export class OliviaDBMemoryStorage extends InMemoryMemory {
       const orig = found as (...args: unknown[]) => Promise<unknown>;
       self[name] = (...args: unknown[]) => {
         if (this.inside.getStore()) return orig.apply(this, args);
-        return this.serial(() =>
-          this.inside.run(true, async () => {
-            await this.load();
+        return this.serial(async () => {
+          // A conflict means another process changed a row between this operation's load and
+          // its write: load again and redo the operation on the fresh rows, a few times.
+          for (let attempt = 1; ; attempt++) {
             try {
-              return await orig.apply(this, args);
-            } finally {
-              await this.persist();
+              return await this.inside.run(true, async () => {
+                await this.load();
+                try {
+                  return await orig.apply(this, args);
+                } finally {
+                  await this.persist();
+                }
+              });
+            } catch (e) {
+              if (!(e instanceof OliviaDbConflictError) || attempt >= MAX_ATTEMPTS) throw e;
+              await new Promise((r) => setTimeout(r, Math.random() * 10 * attempt));
             }
-          }),
-        );
+          }
+        });
       };
     }
   }

@@ -173,6 +173,28 @@ async function http(method: string, path: string, body?: unknown): Promise<Recor
   return JSON.parse(t) as Record<string, unknown>;
 }
 
+test("a tree read that each cuts is the HTTP answer with its next", { skip }, async () => {
+  // Core issue 84: the last ROWS frame sets flag bit 5 and carries the cut listings (spec
+  // native-protocol.md section 6); a client that did not read it failed with P13.
+  const [host, port] = addr!.split(":");
+  const n = await connect(host, port);
+  try {
+    const shelf = `Shelf/c${process.pid}`;
+    await http("POST", `/v1/aggregates/${shelf}`, { fields: { label: "Cut shelf", count: 1 } });
+    for (let i = 1; i <= 3; i++) await http("POST", `/v1/aggregates/${shelf}/Log`, { fields: { note: `note ${i}` } });
+    await http("POST", `/v1/aggregates/${shelf}/Book/1`, { fields: { title: "Book", price: "1.00" } });
+    const rows = await n.get(shelf, { tree: "true", each: "2" });
+    const viaHttp = await http("GET", `/v1/aggregates/${shelf}?tree=true&each=2`);
+    assert.deepEqual(Object.keys(rows.cuts), [`${shelf}/Log`]);
+    assert.deepEqual(rows.toJson(false), viaHttp);
+    const whole = await n.get(shelf, { tree: "true", each: "3" });
+    assert.deepEqual(whole.cuts, {});
+    assert.equal("next" in (whole.toJson(false) as object), false);
+  } finally {
+    n.close();
+  }
+});
+
 test("rows are the HTTP answer and fields read without JSON", { skip }, async () => {
   const [host, port] = addr!.split(":");
   const n = await connect(host, port);

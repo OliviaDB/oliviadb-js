@@ -2110,7 +2110,9 @@ export class ReconnectingNativeClient {
     const ms = Math.min(2000, 50 * 2 ** Math.min(this.failures - 1, 6));
     await new Promise<void>((r) => {
       const t = setTimeout(r, ms);
-      t.unref?.();
+      // A caller is waiting for this connect: the wait keeps the process alive, as the request it
+      // belongs to does, unless the client was unref()ed.
+      if (this.unreffed) t.unref?.();
     });
   }
 

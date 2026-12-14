@@ -28,7 +28,13 @@ function hanging() {
     return new Promise((_res, rej) => {
       const s = init?.signal;
       if (!s) return;
-      const f = () => rej(s.reason instanceof Error ? s.reason : new Error("aborted"));
+      // A real fetch holds a socket open; AbortSignal.timeout's timer does not keep the process
+      // alive (Node 22 then ends the test run with this promise pending), so this one does.
+      const keep = setInterval(() => {}, 1000);
+      const f = () => {
+        clearInterval(keep);
+        rej(s.reason instanceof Error ? s.reason : new Error("aborted"));
+      };
       if (s.aborted) f();
       else s.addEventListener("abort", f, { once: true });
     });

@@ -1643,7 +1643,7 @@ export class Db {
     o: ListOptions<NoInfer<W>> = {},
   ): Promise<S | undefined> {
     let total: bigint | Decimal | undefined;
-    for (const v of await this.aggregate(c, "sum", f, o)) {
+    await this.aggregate(c, "sum", f, o, (v) => {
       if (f.kind === "int") {
         const x = intOf(v);
         if (x === undefined) throw new DecodeError(`sum of ${f.name}: ${JSON.stringify(v)} is no integer`);
@@ -1653,7 +1653,7 @@ export class Db {
         if (x === undefined) throw new DecodeError(`sum of ${f.name}: ${JSON.stringify(v)} is no decimal`);
         total = total === undefined ? x : (total as Decimal).add(x);
       }
-    }
+    });
     return total as S | undefined;
   }
 
@@ -1683,33 +1683,48 @@ export class Db {
     keep: number,
   ): Promise<T | undefined> {
     let best: T | undefined;
-    for (const v of await this.aggregate(c, op, f, o)) {
+    await this.aggregate(c, op, f, o, (v) => {
       const x = f.conv.from(v);
       if (x === undefined) throw new DecodeError(`${op} of ${f.name}: ${JSON.stringify(v)} is of the wrong type`);
       if (best === undefined || Math.sign(compareValues(x, best)) === keep) best = x;
-    }
+    });
     return best;
   }
 
-  /** The non-null `value` of each page's aggregate, the pages read at one version. */
+  /**
+   * Hands the non-null `value` of each page's aggregate to `fold` as the page arrives (one
+   * accumulator, no per-page buffer), the pages read at one version. The first error `fold` throws
+   * is thrown after the last page, so a later failed read or a `next` that does not advance is
+   * reported first.
+   */
   private async aggregate<M, W>(
     c: CanList<M> & { readonly [FILTER]?: W },
     op: "sum" | "min" | "max",
     f: OrdField<M, unknown>,
     o: ListOptions<W>,
-  ): Promise<unknown[]> {
+    fold: (v: unknown) => void,
+  ): Promise<void> {
     const params = listParams(withGrantLimit(c, o));
     if (o.where !== undefined) params.where = JSON.stringify(whereBody(c.type, o.where as object, "where"));
     params.aggregate = `${op}:${f.name}`;
-    const out: unknown[] = [];
+    let failed: { error: unknown } | undefined;
     let last: string | undefined;
     for (;;) {
       const v = await this.conn.count(false, c.path.text, params);
       const a = v.aggregate;
       if (!a || typeof a !== "object") throw new DecodeError(`${op} of ${f.name}: no aggregate in the answer`);
       const value = (a as Json).value;
-      if (value !== null && value !== undefined) out.push(value);
-      if (typeof v.next !== "string") return out;
+      if (failed === undefined && value !== null && value !== undefined) {
+        try {
+          fold(value);
+        } catch (error) {
+          failed = { error };
+        }
+      }
+      if (typeof v.next !== "string") {
+        if (failed !== undefined) throw failed.error;
+        return;
+      }
       if (v.next === last)
         throw new DecodeError("the aggregate's next did not advance: stopped instead of reading the same page again");
       last = v.next;

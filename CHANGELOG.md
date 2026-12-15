@@ -8,6 +8,14 @@ server releases).
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-15
+
+### Fixed
+
+- `sum`, `min` and `max` over a listing stop with an error when the server's `next` does not advance, as the
+  Python client does, instead of reading the same page forever. A test pins that text `min` and `max` follow the
+  server's UTF-8 byte order across pages. Refs OliviaDB/oliviadb#232.
+
 ## [0.5.0] - 2026-12-14
 
 ### Breaking

@@ -65,6 +65,28 @@ test("min and max keep the field's own type and combine the pages", async () => 
   assert.equal((await hi.db.max(notes, booked))?.toString(), "2026-03-01");
 });
 
+test("text min and max across pages follow the server's UTF-8 byte order (U+E000 before U+10000)", async () => {
+  const name = new OrdField<{ amount: Decimal }, string>("name", V.str);
+  const bmp = "\uE000";
+  const supplementary = "\u{10000}";
+  const lo = fixture([page("min", "name", supplementary, "k"), page("min", "name", bmp, null)]);
+  assert.equal(await lo.db.min(notes, name), bmp);
+  const lo2 = fixture([page("min", "name", bmp, "k"), page("min", "name", supplementary, null)]);
+  assert.equal(await lo2.db.min(notes, name), bmp);
+  const hi = fixture([page("max", "name", bmp, "k"), page("max", "name", supplementary, null)]);
+  assert.equal(await hi.db.max(notes, name), supplementary);
+});
+
+test("a next that does not advance is an error naming it, not an endless loop", async () => {
+  const { db, urls } = fixture([
+    page("sum", "qty", "1", "k"),
+    page("sum", "qty", "1", "k"),
+    page("sum", "qty", "1", "k"),
+  ]);
+  await assert.rejects(db.sum(notes, qty), /did not advance/);
+  assert.equal(urls.length, 2);
+});
+
 test("a masked field is the server's 403 and the client does not hide it", async () => {
   const { db } = fixture([403]);
   await assert.rejects(db.sum(notes, amount), (e: unknown) => e instanceof OliviaDbError && e.status === 403);

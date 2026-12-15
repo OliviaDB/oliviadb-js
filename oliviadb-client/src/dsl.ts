@@ -1702,6 +1702,7 @@ export class Db {
     if (o.where !== undefined) params.where = JSON.stringify(whereBody(c.type, o.where as object, "where"));
     params.aggregate = `${op}:${f.name}`;
     const out: unknown[] = [];
+    let last: string | undefined;
     for (;;) {
       const v = await this.conn.count(false, c.path.text, params);
       const a = v.aggregate;
@@ -1709,6 +1710,9 @@ export class Db {
       const value = (a as Json).value;
       if (value !== null && value !== undefined) out.push(value);
       if (typeof v.next !== "string") return out;
+      if (v.next === last)
+        throw new DecodeError("the aggregate's next did not advance: stopped instead of reading the same page again");
+      last = v.next;
       params.as_of ??= String(versionOf(v));
       params.after = v.next;
     }

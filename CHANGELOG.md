@@ -8,6 +8,8 @@ server releases).
 
 ## [Unreleased]
 
+## [0.5.5] - 2026-12-16
+
 ### Changed
 
 - The three packages declare `homepage` and `bugs` in their `package.json`, and their READMEs link this changelog and the server's release notes. Refs OliviaDB/oliviadb#366
@@ -27,6 +29,8 @@ server releases).
 - An update, delete, `updateAs` or `updateChecked` of a path addressed by position (`{ at: n }`, `@n`) is refused with `RequestRefusedError`: it names whichever child is n-th when the write arrives, so two concurrent "delete the first note" deleted two notes. Address the child by its ordinal. Refs OliviaDB/oliviadb#352
 
 ## [0.5.4] - 2026-12-16
+
+Not published as a whole: the core release, the engine crates, Maven Central and PyPI were not built (the macOS release runners were unavailable). Everything listed here ships in 0.5.5.
 
 ### Fixed
 

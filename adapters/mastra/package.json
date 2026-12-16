@@ -3,6 +3,10 @@
   "version": "0.5.4",
   "description": "Mastra memory storage backed by OliviaDB",
   "license": "Apache-2.0",
+  "homepage": "https://olivia-db.com/",
+  "bugs": {
+    "url": "https://github.com/OliviaDB/oliviadb/issues"
+  },
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

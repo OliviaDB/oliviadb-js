@@ -23,7 +23,7 @@ test("a literal %2A level is refused by watch and watchStream, a * level is not"
   const db = new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
   const literal = watched(Path.root("Customer").level("*").child("Account").level("%2A").child("Posting"));
   await assert.rejects(db.watch(literal), /pattern/);
-  await assert.rejects(db.watchStream(literal).next(), /pattern/);
+  assert.throws(() => db.watchStream(literal), /pattern/);
   assert.equal(sent.length, 0, "nothing was sent");
   await db.watch(watched(Path.root("Customer").level("*").child("Account").level("*").child("Posting")));
   assert.equal(sent.length, 1);

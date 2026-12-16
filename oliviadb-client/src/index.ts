@@ -258,6 +258,14 @@ export class OliviaDbError extends Error {
     return typeof v === "string" ? v : undefined;
   }
 
+  /**
+   * Whether this is the 403 of a read as of a version (or time) on a profile that does not say
+   * `as_of allowed`: the read can be made again without `asOf` and sees the current data
+   * (OliviaDB/oliviadb#252).
+   */
+  get refusesAsOf(): boolean {
+    return this.status === 403 && String(this.detail).includes("does not allow reads as of a time");
+  }
   /** The index the problem names (a unique index that holds the key, an unknown index). */
   get index(): string | undefined {
     return this.text("index");
@@ -715,6 +723,8 @@ export class OliviaDbClient {
     return h;
   }
 
+  private warned429 = false;
+
   private retrying(method: string, path: string, attempt: number, error: OliviaDbError, waitMs: number): void {
     if (this.onRetry)
       tell(this.onRetry, { protocol: "http", method, path, attempt, error, waitMs, pathTemplate: pathTemplate(path) });
@@ -845,9 +855,20 @@ export class OliviaDbClient {
         attempt++;
         this.next(r.headers.get("oliviadb-primary"));
         // A move to another node is tried at once; the same node after its Retry-After.
+        // A 429's Retry-After is whole seconds, at least 1: `retry-after-ms` is the exact wait
+        // (OliviaDB/oliviadb#319).
+        if (r.status === 429 && !this.warned429) {
+          this.warned429 = true;
+          console.warn(
+            `oliviadb: ${method} ${path}: 429 rate-limited by the server (http_limits); waiting before sending again. Set http_limits on the server for a benchmark or an internal service.`,
+          );
+        }
+        const exactMs = Number(r.headers.get("retry-after-ms"));
         const waitMs =
           n === 1 || attempt % n === 0
-            ? Math.max(100, 1000 * Number(r.headers.get("retry-after") ?? 1) * Math.max(1, Math.floor(attempt / n)))
+            ? r.headers.get("retry-after-ms") !== null && Number.isFinite(exactMs) && exactMs >= 0
+              ? exactMs
+              : Math.max(100, 1000 * Number(r.headers.get("retry-after") ?? 1) * Math.max(1, Math.floor(attempt / n)))
             : 0;
         this.retrying(method, path, attempt, e, waitMs);
         if (waitMs) await new Promise((res) => setTimeout(res, waitMs));

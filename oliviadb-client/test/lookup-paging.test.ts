@@ -77,6 +77,6 @@ test("an erased change decodes with its identity and no sides (#308)", () => {
   assert.equal("before" in j || "after" in j, false);
 });
 
-test("a change with neither a node nor the erased flag is still an error (#308)", () => {
-  assert.throws(() => new Change(frame(0, false), new Map() as never).toJson(), NativeProtocolError);
+test("a change that announces a node and has none is still an error (#308)", () => {
+  assert.throws(() => new Change(frame(1, false), new Map() as never).toJson(), NativeProtocolError);
 });

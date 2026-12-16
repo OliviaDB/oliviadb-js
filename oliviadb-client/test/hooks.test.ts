@@ -87,3 +87,35 @@ test("otelTraceparent writes the active context with the propagator", () => {
   const none = { context: api.context, propagation: { inject: () => {} } };
   assert.equal(otelTraceparent(none)(), undefined);
 });
+
+// OliviaDB/oliviadb#319: a 429's `Retry-After` is whole seconds (at least 1); `retry-after-ms` is the
+// exact wait, which the client sleeps; the first 429 is logged at WARNING, once.
+test("a 429 waits the exact retry-after-ms and the first is warned about", async () => {
+  let n = 0;
+  const fetch: typeof globalThis.fetch = () =>
+    Promise.resolve(
+      ++n < 3
+        ? new Response(
+            JSON.stringify({ type: "rate-limited", title: "t", status: 429, detail: "d", retryable: true }),
+            { status: 429, headers: { "retry-after": "1", "retry-after-ms": "30" } },
+          )
+        : new Response("{}", { status: 200 }),
+    );
+  const seen: RetryEvent[] = [];
+  const c = new OliviaDbClient({ baseUrl: "http://a.invalid", apiKey: "k", fetch, onRetry: (e) => seen.push(e) });
+  const warnings: string[] = [];
+  const warn = console.warn;
+  console.warn = (...a: unknown[]) => void warnings.push(a.join(" "));
+  const t0 = Date.now();
+  try {
+    await c.request("GET", "/v1/aggregates/Customer/C1");
+  } finally {
+    console.warn = warn;
+  }
+  assert.ok(Date.now() - t0 < 900, "slept the whole second");
+  assert.deepEqual(
+    seen.map((e) => e.waitMs),
+    [30, 30],
+  );
+  assert.equal(warnings.filter((w) => w.includes("429")).length, 1, "only the first is warned about");
+});

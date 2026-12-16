@@ -38,5 +38,7 @@ Any AI SDK model works in place of `openai(...)` (the tests use the SDK's `MockL
 
 * Documentation: <https://docs.olivia-db.com/>
 * Repository: <https://github.com/OliviaDB/oliviadb-js> (`adapters/ai-sdk`)
+* Changelog of this package: <https://github.com/OliviaDB/oliviadb-js/blob/main/CHANGELOG.md>
+* Release notes of the server (they apply to the server this client talks to): <https://github.com/OliviaDB/oliviadb/releases>
 
 Licence: Apache-2.0.

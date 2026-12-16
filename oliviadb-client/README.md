@@ -95,6 +95,10 @@ A write never loses part of what you gave it silently:
   listing throws instead of being dropped.
 * `PlainDate.of`/`parse`, `Instant.parse` and `new Decimal` refuse an impossible value
   (`2026-02-31`, `24:61:99`, a negative scale); a date is never rolled over to another one.
+  `Instant.parse` also takes an RFC 3339 offset (`2026-12-16T10:00:00+02:00`) and gives the UTC instant.
+  `new PlainDate(days)` takes raw days since 1970-01-01 (`new PlainDate(2026)` is 1975-07-20) and is
+  deprecated; use `PlainDate.of(2026, 12, 16)` or `PlainDate.parse("2026-12-16")`.
+* `db.update(node, {})` and `{ set: {} }` throw `RequestRefusedError`: a patch sets or adds a field.
 * A listing with `where` counts `limit` in nodes **examined**, so a page can be empty and still have
   a `next`: an empty page is not the end. `db.listAll` and `db.pages` follow `next` to the end; a loop
   of your own must stop on `next === undefined`, never on `nodes.length === 0`. `count`, `sum`, `min`
@@ -106,5 +110,7 @@ Refs OliviaDB/oliviadb#338, #339, #340, #341, #350.
 
 * Documentation: <https://docs.olivia-db.com/>
 * Repository: <https://github.com/OliviaDB/oliviadb-js>
+* Changelog of this package: <https://github.com/OliviaDB/oliviadb-js/blob/main/CHANGELOG.md>
+* Release notes of the server (they apply to the server this client talks to): <https://github.com/OliviaDB/oliviadb/releases>
 
 Licence: Apache-2.0.

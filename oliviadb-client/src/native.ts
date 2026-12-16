@@ -2008,6 +2008,23 @@ export class Change {
     if (!op) throw new NativeProtocolError("change op");
     const id = hex(r.take(16));
     const parent = r.str();
+    if (r.atEnd && !(cflags & 3)) {
+      // The frame an erasure had before the server sent its identity (0.5.2 and older): it ends at
+      // the parent, with no node and no path. It is an erasure whose identity is unknown
+      // (OliviaDB/oliviadb#308: a mixed deployment must not fail at it).
+      return {
+        key: id,
+        position,
+        collection: "",
+        path: "",
+        type: "",
+        node_key: null,
+        op,
+        version: intJson(version),
+        layout: null,
+        erased: true,
+      };
+    }
     if (cflags & 4) {
       // The data subject was erased: no node, so its identity follows the parent (spec
       // native-protocol.md 6.2: path, type, key as JSON text). The record is the HTTP stream's, with

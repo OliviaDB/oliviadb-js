@@ -103,6 +103,18 @@ await db.txn((t) => {
 const owner = await db.lookup(Index.cardByPan("5500000000000004")); // Customer | undefined
 ```
 
+### Transactions and addresses: what to know
+
+- `db.txn(f)` runs `f` again on a 412, so `f` **may run several times** (`t.attempt` is the number
+  of the run, from 1; `db.txn(f, { retries: 1 })` sets how often, default `TXN_RETRIES`, 3): do not
+  send mail, write files or count metrics inside it, do those after `txn` returns. `t.get` is a
+  plain read of the newest version, not part of the transaction; `t.unchangedSince(path, version)`
+  or `t.updateChecked` make the commit depend on it.
+- A typed path (`NodePath`, `CollPath`) must name its type: `Path.fromText(text)` of another type
+  or level (a path taken from a request body) is refused with `RequestRefusedError`.
+- A write (update, delete) cannot address an ordered child by position (`{ at: n }`): read the
+  child and use its ordinal (`{ ord }`).
+
 ## What is here
 
 | Directory | What |

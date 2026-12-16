@@ -37,5 +37,7 @@ Give the same `memory` to a Mastra `Agent`.
 
 * Documentation: <https://docs.olivia-db.com/>
 * Repository: <https://github.com/OliviaDB/oliviadb-js> (`adapters/mastra`)
+* Changelog of this package: <https://github.com/OliviaDB/oliviadb-js/blob/main/CHANGELOG.md>
+* Release notes of the server (they apply to the server this client talks to): <https://github.com/OliviaDB/oliviadb/releases>
 
 Licence: Apache-2.0.

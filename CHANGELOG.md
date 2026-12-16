@@ -8,6 +8,24 @@ server releases).
 
 ## [Unreleased]
 
+### Changed
+
+- The three packages declare `homepage` and `bugs` in their `package.json`, and their READMEs link this changelog and the server's release notes. Refs OliviaDB/oliviadb#366
+
+### Fixed
+
+- `db.update`, `t.update` and `t.updateAs` refuse a patch that sets and adds the same field with `RequestRefusedError` before anything is sent (it reached the server's 422), as the Rust and Java clients do. Refs OliviaDB/oliviadb#338
+- `listAll`, `pages`, `next`, `count`, `sum`, `min`, `max` and `lookupCount` read the pages after the first at the first page's version only while the profile allows `as_of`: on the 403 of a profile without `as_of allowed` they read that page again without it, as the Java client does, and the following pages are not pinned. `listAll` takes `{ snapshot: false }` like `pages`. `OliviaDbError.refusesAsOf` tells that 403. Refs OliviaDB/oliviadb#252, OliviaDB/oliviadb#266
+- The HTTP client waits the exact `retry-after-ms` a 429 carries (`Retry-After` is whole seconds, at least 1) and logs the first 429 with `console.warn`. Refs OliviaDB/oliviadb#319
+- A native change stream reads the erased CHANGE frame of a server older than 0.5.4 too: a frame that ends at `parent`, with no node, is an erasure whose `path` and `type` are empty; a mixed deployment (0.5.5 client, 0.5.2 server) no longer fails at it with "a frame shorter than its fields". Reading the frame with the node's identity needs a server of 0.5.4 or later. The typed `Change` has an `erased` member (`before` and `after` are absent; a plain delete has `erased: false`). Refs OliviaDB/oliviadb#308
+- `db.watchStream` and `db.changes` refuse a path that cannot match (a key `"*"` encoded as a literal, `%2A`) when they are called, not at the first `next()` of the iterator, and the message names the codegen release that has `.any()` below the root (`oliviadb codegen` 0.5.4 or later). Refs OliviaDB/oliviadb#311
+- `db.update`, `t.update` and `t.updateAs` refuse a patch that sets and adds no field (`{}`, `{ set: {} }`) with `RequestRefusedError` instead of committing a new version that changes nothing, as the Rust client does. Refs OliviaDB/oliviadb#338
+- `Instant.parse` accepts RFC 3339 offsets (`2026-12-16T10:00:00+02:00`) and normalises them to UTC. `PlainDate.of(y, m, d)` and `PlainDate.parse(iso)` are the checked factories; `new PlainDate(days)` (raw days since 1970-01-01, so `new PlainDate(2026)` is 1975-07-20) is deprecated and kept working, `PlainDate.fromEpochDays(n)` is its explicit form. Refs OliviaDB/oliviadb#341
+- A test pins that code generated for a newer schema reads an optional field a server on the older schema does not have as absent, not as `""` (the TypeScript decoder already did; the Rust and Java clients did not). Refs OliviaDB/oliviadb#316
+- `NodePath` and `CollPath` refuse a path that does not name their type (`RequestRefusedError`), so `X.node(model)` with a path taken from a request body (`Path.fromText`) cannot steer a get, update or delete to another type or level. Refs OliviaDB/oliviadb#343
+- `db.txn(f, { retries })` makes the retry count a per-call setting, `t.attempt` is the number of the run, and the docs say that `f` may run again after a 412 (keep side effects out of it) and that `t.get` is not part of the transaction (`unchangedSince` or `updateChecked` make the commit depend on a read). Refs OliviaDB/oliviadb#351
+- An update, delete, `updateAs` or `updateChecked` of a path addressed by position (`{ at: n }`, `@n`) is refused with `RequestRefusedError`: it names whichever child is n-th when the write arrives, so two concurrent "delete the first note" deleted two notes. Address the child by its ordinal. Refs OliviaDB/oliviadb#352
+
 ## [0.5.4] - 2026-12-16
 
 ### Fixed

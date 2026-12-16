@@ -4,3 +4,8 @@ extend-ignore-re = ["\\b[0-9a-fA-F]{8,}\\b"]
 [default.extend-words]
 # LlamaIndex's metadata filter operator "not in".
 NIN = "NIN"
+# Deliberate misspellings: the silent-data tests send misspelled field and
+# column names and expect the client to reject them.
+emial = "emial"
+balanse = "balanse"
+staus = "staus"

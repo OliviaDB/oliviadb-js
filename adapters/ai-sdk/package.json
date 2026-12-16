@@ -37,6 +37,6 @@
   },
   "dependencies": {
     "@olivia-db/client": "0.5.5",
-    "ai": "7.0.188"
+    "ai": "7.1.4"
   }
 }

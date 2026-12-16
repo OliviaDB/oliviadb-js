@@ -37,7 +37,7 @@
   },
   "dependencies": {
     "@olivia-db/client": "0.5.5",
-    "@mastra/core": "1.87.0",
-    "@mastra/memory": "1.42.0"
+    "@mastra/core": "1.89.0",
+    "@mastra/memory": "1.44.0"
   }
 }

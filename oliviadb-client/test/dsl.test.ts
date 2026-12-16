@@ -265,4 +265,8 @@ test("a node read leaves the child lists empty and isTree false; a tree read fil
     children: { Note: [{ type: "Note", layout: "sha256:bb", key: {}, fields: { text: "a" } }] },
   });
   assert.deepEqual([tree.notes.map((n) => n.text), tree.isTree], [["a"], true]);
+  // OliviaDB/oliviadb#266: the 1000 nodes of a tree stopped it before its listing (`next` names the
+  // cut listing, docs/network-api.md, Reads): an empty list there is not "no notes".
+  const cut = decode(SHELF, { ...node, children: { Note: [] }, next: { "Shelf/s/Note": "" } });
+  assert.deepEqual([cut.notes, cut.isTree], [[], false]);
 });

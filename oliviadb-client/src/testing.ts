@@ -3,7 +3,7 @@
  * An OliviaDB server in a Docker container for tests, with Node's own modules and the `docker`
  * command (no dependency). Import it from `@olivia-db/client/testing`.
  *
- *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.2", { schema: "ledger.olv" });
+ *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.4", { schema: "ledger.olv" });
  *     db.addKey("teller");
  *     db.addKey("support", { attrs: { branch: "B1" } });
  *     await db.start();
@@ -25,6 +25,7 @@ import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { sendBatch } from "./batching.ts";
 import { OliviaDbClient } from "./index.ts";
 import type { ClientOptions } from "./index.ts";
 import { NativeClient } from "./native.ts";
@@ -75,10 +76,12 @@ export function ndjsonOperations(text: string): { line: number; op: Record<strin
 }
 
 /** Seeds an NDJSON fixture (a path, or the text itself when it holds a newline or starts with
- *  `{`) through `POST /v1/txn`, one atomic transaction per `batchSize` operations, so the data
- *  passes the schema's checks and the profile's grants as production writes do. A refused batch
- *  applies none of its operations and rejects with an error naming the batch's first line.
- *  Resolves to the number of operations applied. */
+ *  `{`) through `POST /v1/txn`, one atomic transaction per `batchSize` operations, so
+ *  the data passes the schema's checks and the profile's grants as production writes do. Under
+ *  `txn scope aggregate` a transaction may write one aggregate record only: a batch of several
+ *  roots is refused (403, nothing applied) and is then sent as one transaction for each run of the
+ *  same root. A refused transaction applies none of its operations and rejects with an error naming
+ *  its first line. Resolves to the number of operations applied. */
 export async function loadNdjson(
   client: OliviaDbClient,
   fixture: string,
@@ -87,12 +90,23 @@ export async function loadNdjson(
   if (!Number.isInteger(batchSize) || batchSize < 1) throw new Error(`batchSize must be at least 1, got ${batchSize}`);
   const text = fixture.includes("\n") || fixture.trimStart().startsWith("{") ? fixture : readFileSync(fixture, "utf8");
   const ops = ndjsonOperations(text);
+  // The default `txn scope aggregate` refuses a transaction that writes two aggregate records (403,
+  // nothing applied): a batch of several roots is then sent as one transaction for each run of the
+  // same root, and later batches are cut that way at once (OliviaDB/oliviadb#269).
+  const paths = ops.map((o) => (typeof o.op.path === "string" ? o.op.path : ""));
+  const byRoot = { value: false };
   for (let i = 0; i < ops.length; i += batchSize) {
-    const batch = ops.slice(i, i + batchSize);
-    try {
-      await client.request("POST", "/v1/txn", { ops: batch.map((b) => b.op) });
-    } catch (e) {
-      throw new Error(`fixture lines from ${batch[0].line}: ${(e as Error).message}`, { cause: e });
+    const sent = await sendBatch(
+      paths,
+      i,
+      Math.min(i + batchSize, ops.length),
+      (a, b) => client.request("POST", "/v1/txn", { ops: ops.slice(a, b).map((x) => x.op) }),
+      byRoot,
+      true,
+    );
+    for (const r of sent) {
+      if (r.error === undefined) continue;
+      throw new Error(`fixture lines from ${ops[r.start].line}: ${(r.error as Error).message}`, { cause: r.error });
     }
   }
   return ops.length;
@@ -110,9 +124,10 @@ function docker(args: string[], check = true): { status: number; stdout: string;
 }
 
 /** A port below the system's ephemeral range, free on 127.0.0.1. */
-async function freePort(): Promise<number> {
+async function freePort(from = 20000, to = 30000, not = 0): Promise<number> {
   for (let i = 0; i < 200; i++) {
-    const p = randomInt(20000, 30000);
+    const p = randomInt(from, to);
+    if (p === not) continue;
     const ok = await new Promise<boolean>((resolve) => {
       const s = net.createServer();
       s.once("error", () => resolve(false));
@@ -120,7 +135,7 @@ async function freePort(): Promise<number> {
     });
     if (ok) return p;
   }
-  throw new Error("no free port in 20000-29999");
+  throw new Error(`no free port in ${from}-${to - 1}`);
 }
 
 export interface ContainerOptions {
@@ -132,6 +147,22 @@ export interface ContainerOptions {
   startupTimeoutSeconds?: number;
   /** Run the server in its ephemeral mode (see `OliviaDbContainer.ephemeral()`). */
   ephemeral?: boolean;
+  /** The host ports (on 127.0.0.1) of the HTTP and the native port, instead of free ports picked at random from
+   *  20000-29999: for a CI that assigns a container its ports. A port that is taken fails `start()` as Docker says. */
+  ports?: { http: number; native: number };
+  /** Pick both host ports at random from `[from, to)` (free when picked) instead of 20000-29999. */
+  portRange?: { from: number; to: number };
+  /** The Docker container's name (`docker create --name`), for a CI that tells its containers by name. */
+  name?: string;
+}
+
+function checkPort(p: number): void {
+  if (!Number.isInteger(p) || p < 1 || p > 65535) throw new Error(`not a port: ${p}`);
+}
+
+function checkName(name: string): void {
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]*$/.test(name))
+    throw new Error(`a container name is letters, digits, _ . - and starts with a letter or digit: ${name}`);
 }
 
 export class OliviaDbContainer {
@@ -148,6 +179,9 @@ export class OliviaDbContainer {
   private readonly jwks: string;
   private fresh = 0;
   private isEphemeral = false;
+  private fixedPorts: { http: number; native: number } | undefined;
+  private range: { from: number; to: number } | undefined;
+  private containerName: string | undefined;
 
   readonly image: string;
 
@@ -156,6 +190,9 @@ export class OliviaDbContainer {
     this.schema = options.schema;
     this.tenant = options.tenant ?? "test";
     this.isEphemeral = options.ephemeral ?? false;
+    if (options.ports !== undefined) this.ports(options.ports.http, options.ports.native);
+    if (options.portRange !== undefined) this.portRange(options.portRange.from, options.portRange.to);
+    if (options.name !== undefined) this.name(options.name);
     this.timeoutMs = (options.startupTimeoutSeconds ?? 120) * 1000;
     const pair = generateKeyPairSync("ec", { namedCurve: "P-256" });
     this.jwtKey = pair.privateKey;
@@ -201,6 +238,48 @@ export class OliviaDbContainer {
     return this;
   }
 
+  /** Publishes the HTTP and the native port on these host ports (on 127.0.0.1) instead of random ones. Give it
+   *  before `start()`. */
+  ports(http: number, native: number): this {
+    if (this.id !== undefined) throw new Error("ports() is given before start()");
+    checkPort(http);
+    checkPort(native);
+    if (http === native) throw new Error(`the HTTP and the native port must differ: ${http}`);
+    this.fixedPorts = { http, native };
+    this.range = undefined;
+    return this;
+  }
+
+  /** Picks both host ports at random from `[from, to)` instead of from 20000-29999. Give it before `start()`. */
+  portRange(from: number, to: number): this {
+    if (this.id !== undefined) throw new Error("portRange() is given before start()");
+    checkPort(from);
+    checkPort(to - 1);
+    if (to - from < 2) throw new Error(`a range of two ports at least is needed: [${from}, ${to})`);
+    this.range = { from, to };
+    this.fixedPorts = undefined;
+    return this;
+  }
+
+  /** Names the Docker container (`docker create --name`). Give it before `start()`. */
+  name(name: string): this {
+    if (this.id !== undefined) throw new Error("name() is given before start()");
+    checkName(name);
+    this.containerName = name;
+    return this;
+  }
+
+  /** The arguments of `docker create` for these host ports. */
+  createArgs(http: number, native: number): string[] {
+    return [
+      "create", "--entrypoint", "/usr/bin/tini", "--no-healthcheck",
+      ...(this.containerName === undefined ? [] : ["--name", this.containerName]),
+      "-p", `127.0.0.1:${http}:${HTTP_PORT}`,
+      "-p", `127.0.0.1:${native}:${NATIVE_PORT}`,
+      this.image, "--", "sh", "-c", START,
+    ]; // prettier-ignore
+  }
+
   /** The configuration file's text (keys as digests). */
   config(): string {
     const cfg: Record<string, unknown> = {
@@ -243,14 +322,14 @@ export class OliviaDbContainer {
 
   async start(): Promise<this> {
     if (this.keys.length === 0) throw new Error("OliviaDbContainer: give at least one key with addKey");
-    this.httpPort = await freePort();
-    this.nativePort_ = await freePort();
-    this.id = docker([
-      "create", "--entrypoint", "/usr/bin/tini", "--no-healthcheck",
-      "-p", `127.0.0.1:${this.httpPort}:${HTTP_PORT}`,
-      "-p", `127.0.0.1:${this.nativePort_}:${NATIVE_PORT}`,
-      this.image, "--", "sh", "-c", START,
-    ]).stdout.trim(); // prettier-ignore
+    if (this.fixedPorts !== undefined) {
+      this.httpPort = this.fixedPorts.http;
+      this.nativePort_ = this.fixedPorts.native;
+    } else {
+      this.httpPort = await freePort(this.range?.from, this.range?.to);
+      this.nativePort_ = await freePort(this.range?.from, this.range?.to, this.httpPort);
+    }
+    this.id = docker(this.createArgs(this.httpPort, this.nativePort_)).stdout.trim();
     try {
       this.put();
       docker(["start", this.id]);

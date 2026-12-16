@@ -14,6 +14,24 @@ npm install @olivia-db/client
 
 Node.js 22.18 or later.
 
+### CommonJS and ES modules
+
+The package ships ES modules and a CommonJS build: `import` and `require` both work, for the
+root and for every subpath (`/native`, `/dsl`, `/schema`, `/testing`), and TypeScript finds the
+declarations under `module: commonjs` (`moduleResolution: node10`, through `typesVersions`),
+`node16` and `nodenext`. A NestJS project with its default `tsconfig` can use the generated clients.
+
+### Change streams and versions
+
+A change stream keeps at most `highWaterMark` frames (default 4096, `CHANGE_BUFFER`) for a reader that
+is not waiting: `db.changes(path, { highWaterMark })`, `db.watchStream`, `NativeClient.changes`. A reader
+that falls further behind gets the frames kept, then an `OliviaDbError` with status 503 `change buffer
+full`, and the stream is cancelled: open it again from the position of the last change read. The
+protocol has no per-stream credit yet, so this is the client's own limit.
+
+A version (`asOf`, `unchangedSince`, `getVersioned`) is a `bigint` or its decimal text, never a
+`number`: it is above 2^53 - 1 and would round.
+
 ## Example
 
 A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data
@@ -63,6 +81,26 @@ export default [{ rules: { "@typescript-eslint/no-floating-promises": "error" } 
 A transaction is closed when it is sent: an operation added afterwards (a callback that keeps the
 `t` it was given, an `updateChecked` nobody awaited) throws `TxnClosedError` instead of being lost.
 Refs OliviaDB/oliviadb#107.
+
+## Writes the client cannot express are refused
+
+A write never loses part of what you gave it silently:
+
+* A property an insert or a patch does not know (`{ ...dto, emial }`) throws `RequestRefusedError`
+  naming it; the compiler's excess-property check does not see through spreads and DTOs.
+* In a patch `null` clears an optional field and `undefined` throws (it used to change nothing);
+  `t.updateChecked` clears an optional field that the function sets to `null` or removes. Its
+  function gets the model with only the fields the patch type grants assignable (`m.status = ...`
+  is a compile error when the profile does not grant it); a change to a key, a path or a child
+  listing throws instead of being dropped.
+* `PlainDate.of`/`parse`, `Instant.parse` and `new Decimal` refuse an impossible value
+  (`2026-02-31`, `24:61:99`, a negative scale); a date is never rolled over to another one.
+* A listing with `where` counts `limit` in nodes **examined**, so a page can be empty and still have
+  a `next`: an empty page is not the end. `db.listAll` and `db.pages` follow `next` to the end; a loop
+  of your own must stop on `next === undefined`, never on `nodes.length === 0`. `count`, `sum`, `min`
+  and `max` use `limit` as a page size only and always read the whole listing.
+
+Refs OliviaDB/oliviadb#338, #339, #340, #341, #350.
 
 ## Links
 

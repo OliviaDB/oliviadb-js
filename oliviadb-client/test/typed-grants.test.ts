@@ -83,7 +83,7 @@ test("a model read carries the path the server named (#32)", async () => {
 });
 
 test("a unique lookup gives the path of the node found (#42)", async () => {
-  const { db } = fixture(() => ({ results: [{ path: "Shelf/a/Book/1", record: "Shelf/a", root: node }] }));
+  const { db } = fixture(() => ({ version: 7, results: [{ path: "Shelf/a/Book/1", record: "Shelf/a", root: node }] }));
   const hit = await db.lookup(new Unique("by_isbn", ["1"], shelf));
   assert.equal(hit?.path, "Shelf/a/Book/1");
   assert.equal(hit?.record, "Shelf/a");

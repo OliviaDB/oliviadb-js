@@ -26,10 +26,13 @@
  * of the key that reads, and treat a masked profile's text as masked.
  *
  * A node read without `tree` has empty child lists and `isTree` false; a tree read fills them and
- * sets `isTree` (an empty list after a node read is not data: check `isTree`).
+ * sets `isTree` (an empty list after a node read is not data: check `isTree`). A tree read that cut
+ * a listing (`each`, or the 1000 nodes of a tree) leaves `isTree` false too: its lists hold only what
+ * was read, and `getCuts` returns the cut listings and where each goes on.
  */
 
-import { OliviaDbClient, OliviaDbError, type Json, type RequestOptions, type U64 } from "./index.ts";
+import { sendBatch } from "./batching.ts";
+import { OliviaDbClient, OliviaDbError, asVersion, type Json, type RequestOptions, type Version } from "./index.ts";
 
 // ---- errors ----
 
@@ -70,6 +73,10 @@ export class Decimal {
   readonly unscaled: bigint;
   readonly scale: number;
   constructor(unscaled: bigint, scale: number) {
+    if (typeof unscaled !== "bigint") throw new TypeError("Decimal: the unscaled value must be a bigint");
+    // A negative or fractional scale printed `5` for `new Decimal(5n, -2)` (OliviaDB/oliviadb#341).
+    if (!Number.isInteger(scale) || scale < 0 || scale > 1000)
+      throw new RangeError(`Decimal: the scale ${scale} is not an integer from 0 to 1000`);
     this.unscaled = unscaled;
     this.scale = scale;
   }
@@ -135,20 +142,37 @@ function civilFromDays(z: number): [number, number, number] {
 
 const pad = (n: number, w: number) => String(n).padStart(w, "0");
 
+function daysInMonth(y: number, m: number): number {
+  if (m === 2) return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0 ? 29 : 28;
+  return [4, 6, 9, 11].includes(m) ? 30 : 31;
+}
+
 /** A calendar date (`date`): days since 1970-01-01. */
 export class PlainDate {
   readonly days: number;
   constructor(days: number) {
+    if (!Number.isSafeInteger(days)) throw new RangeError(`PlainDate: ${days} is not a whole number of days`);
     this.days = days;
   }
+  /** A checked date: an impossible one (`2026-02-31`, month 13) throws `RangeError`; it is never
+   *  rolled over to another date (OliviaDB/oliviadb#341). Years 0 to 9999. */
   static of(y: number, m: number, d: number): PlainDate {
+    if (![y, m, d].every(Number.isInteger)) throw new RangeError(`PlainDate.of(${y}, ${m}, ${d}): not whole numbers`);
+    if (y < 0 || y > 9999) throw new RangeError(`PlainDate.of: the year ${y} is outside 0..9999`);
+    if (m < 1 || m > 12) throw new RangeError(`PlainDate.of: the month ${m} is outside 1..12`);
+    const last = daysInMonth(y, m);
+    if (d < 1 || d > last) throw new RangeError(`PlainDate.of: ${pad(y, 4)}-${pad(m, 2)} has ${last} days, not ${d}`);
     return new PlainDate(daysFromCivil(y, m, d));
   }
-  /** `YYYY-MM-DD`. */
+  /** `YYYY-MM-DD`; a date the calendar does not have is a DecodeError. */
   static parse(s: string): PlainDate {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(s);
-    if (!m || +m[2] < 1 || +m[2] > 12 || +m[3] < 1 || +m[3] > 31) throw new DecodeError(`date ${JSON.stringify(s)}`);
-    return PlainDate.of(+m[1], +m[2], +m[3]);
+    if (!m) throw new DecodeError(`date ${JSON.stringify(s)}`);
+    try {
+      return PlainDate.of(+m[1], +m[2], +m[3]);
+    } catch (e) {
+      throw new DecodeError(`date ${JSON.stringify(s)}: ${(e as Error).message}`);
+    }
   }
   equals(o: PlainDate): boolean {
     return this.days === o.days;
@@ -166,12 +190,13 @@ export class PlainDate {
 export class Instant {
   readonly micros: bigint;
   constructor(micros: bigint) {
+    if (typeof micros !== "bigint") throw new TypeError("Instant: the microseconds must be a bigint");
     this.micros = micros;
   }
   /** `YYYY-MM-DDTHH:MM:SS[.f{1,6}]Z`, the form the network API shows (it writes six digits). */
   static parse(s: string): Instant {
     const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?Z$/.exec(s);
-    if (!m) throw new DecodeError(`timestamp ${JSON.stringify(s)}`);
+    if (!m || +m[2] > 23 || +m[3] > 59 || +m[4] > 59) throw new DecodeError(`timestamp ${JSON.stringify(s)}`);
     const day = BigInt(PlainDate.parse(m[1]).days);
     const secs = day * 86400n + BigInt(+m[2] * 3600 + +m[3] * 60 + +m[4]);
     return new Instant(secs * 1_000_000n + BigInt((m[5] ?? "").padEnd(6, "0")));
@@ -575,7 +600,11 @@ export function decode<M>(mt: ModelType<M>, node: Json, layouts?: Layouts): M {
   readFields(v, mt.fields, out, true);
   const kids = v.children as Record<string, Json[]> | undefined;
   if (Object.keys(mt.children).length > 0) {
-    out.isTree = kids !== undefined;
+    // A tree read that cut a listing (`each`, or the 1000 nodes of a tree) names it in `next`: the lists
+    // hold only what was read, so the tree is not complete (OliviaDB/oliviadb#266). `getCuts` gives the cut
+    // listings and where each goes on.
+    out.isTree =
+      kids !== undefined && !(v.next !== null && typeof v.next === "object" && Object.keys(v.next).length > 0);
     // A node read leaves the child lists empty (docs/typed-clients.md, as the other clients); `isTree` tells
     // whether they were read.
     for (const [prop, [t, m]] of Object.entries(mt.children))
@@ -629,18 +658,50 @@ export function checkLimit(field: string, limit: string | undefined, value: unkn
     });
 }
 
+/** How `encodeFields` takes a property that is `undefined`: an insert leaves it out; a patch
+ *  refuses it (it would be a silent no-op: write `null` to clear an optional field). */
+export type OnUndefined = "skip" | "refuse";
+
 /** Fields of an object of the language's names as the network API's `fields` (variant cases
- *  with their discriminator). `check: false` skips the types' constraints (a delta to add). */
+ *  with their discriminator). `check: false` skips the types' constraints (a delta to add).
+ *  A property the type does not declare is refused, never dropped (OliviaDB/oliviadb#350). */
 export function encodeFields(
   defs: Readonly<Record<string, FieldDef>>,
   o: Record<string, unknown>,
   out: Json = {},
   check = true,
+  onUndefined: OnUndefined = "skip",
 ): Json {
+  const known = new Set<string>();
+  encodeInto(defs, o, out, check, onUndefined, known);
+  for (const prop of Object.keys(o)) {
+    if (!known.has(prop))
+      throw new RequestRefusedError(
+        `${JSON.stringify(prop)} is not a field of this type (a misspelled name? it would have been dropped)`,
+      );
+  }
+  return out;
+}
+
+function encodeInto(
+  defs: Readonly<Record<string, FieldDef>>,
+  o: Record<string, unknown>,
+  out: Json,
+  check: boolean,
+  onUndefined: OnUndefined,
+  known: Set<string>,
+): void {
   for (const [prop, x] of Object.entries(o)) {
-    if (x === undefined) continue;
     const def = defs[prop];
     if (!def) continue;
+    known.add(prop);
+    if (x === undefined) {
+      if (onUndefined === "refuse")
+        throw new RequestRefusedError(
+          `${def.name}: undefined is not a value; write null to clear an optional field, or leave the property out`,
+        );
+      continue;
+    }
     if (x === null) {
       // `null` leaves an optional field absent (an insert) or clears it (an update).
       if (!def.optional) throw new Error(`${def.name}: the field is required; null is not a value of it`);
@@ -651,13 +712,13 @@ export function encodeFields(
       const c = x as Record<string, unknown>;
       const member = c[prop] as string;
       out[def.name] = member;
-      encodeFields(def.cases[member] ?? {}, c, out, check);
+      // A variant's case fields sit on the same object: they are known to it.
+      encodeInto(def.cases[member] ?? {}, c, out, check, onUndefined, known);
     } else {
       if (check) checkLimit(def.name, def.limit, x);
       out[def.name] = toJson(x);
     }
   }
-  return out;
 }
 
 // ---- paths ----
@@ -706,6 +767,17 @@ export class Path {
   toString(): string {
     return this.text;
   }
+}
+
+/** A level `%2A` is the key `"*"` as a literal, which no wildcard grant matches: the server accepts
+ *  such a watch and nothing arrives (OliviaDB/oliviadb#311), so it is refused. A wildcard is a
+ *  pattern: `Customer.any().accounts().any()`. */
+export function refuseLiteralStar(ws: ReadonlyArray<{ path: Path }>): void {
+  for (const w of ws)
+    if (w.path.text.split("/").includes("%2A"))
+      throw new RangeError(
+        `watch ${w.path.text}: a level %2A is the key "*" as a literal, which matches nothing a wildcard would; name a wildcard with a pattern (Customer.any().accounts().any())`,
+      );
 }
 
 /** How a path names a twin: by its ordinal (stable) or as the n-th with that key now. */
@@ -874,7 +946,11 @@ export interface NativeConn {
   get(path: string, params?: Record<string, string>, o?: RequestOptions): Promise<RowsLike>;
   lookup(index: string, params?: Record<string, string>, o?: RequestOptions): Promise<RowsLike>;
   search(aggregate: string, body: Json, o?: RequestOptions): Promise<RowsLike>;
-  changes(paths: string[], from: string, o?: { signal?: AbortSignal }): AsyncGenerator<{ toJson(): Json }>;
+  changes(
+    paths: string[],
+    from: string,
+    o?: { signal?: AbortSignal; highWaterMark?: number },
+  ): AsyncGenerator<{ toJson(): Json }>;
   /** The fields of a writer layout a descriptor of the connection described. */
   layoutFields?(id: string): LayoutFields | undefined;
   txn(body: Json, o?: RequestOptions): Promise<[number, Json]>;
@@ -965,10 +1041,10 @@ class Conn {
     return this.http.request("GET", `/v1/changes?${q.join("&")}`, undefined, this.o);
   }
 
-  async *stream(paths: string[], from: string, signal?: AbortSignal): AsyncGenerator<Json> {
+  async *stream(paths: string[], from: string, signal?: AbortSignal, highWaterMark?: number): AsyncGenerator<Json> {
     if (!this.native)
       throw new Error("the change stream as it comes needs the native protocol; over HTTP read batches with watch");
-    for await (const c of this.native.changes(paths, from, { signal })) yield c.toJson();
+    for await (const c of this.native.changes(paths, from, { signal, highWaterMark })) yield c.toJson();
   }
 
   get isNative(): boolean {
@@ -1003,21 +1079,21 @@ class Conn {
     return { hits: lookupHits(rows), next: rows.next, version: rows.version ?? 0n };
   }
 
+  /**
+   * Every hit of the key: the server answers a page (100 hits by default) and a `next` cursor, which is
+   * followed until there is none (OliviaDB/oliviadb#306: 150 hits were 100).
+   */
   async lookup(index: string, key: string): Promise<Hit[]> {
-    if (this.http) {
-      const v = await this.http.request<{ results?: Json[] }>(
-        "GET",
-        `/v1/lookup/${enc(index)}${query({ key })}`,
-        undefined,
-        this.o,
-      );
-      return (v.results ?? []).map((h) => ({
-        path: textOf(h.path),
-        record: textOf(h.record),
-        root: h.root && typeof h.root === "object" ? (h.root as Json) : undefined,
-      }));
+    const out: Hit[] = [];
+    let params: Record<string, string> = key ? { key } : {};
+    for (;;) {
+      const page = await this.lookupPage(index, params);
+      out.push(...page.hits);
+      if (page.next === undefined || page.next === null) return out;
+      if (params.after === page.next)
+        throw new DecodeError(`lookup ${index}: the server gave the same next cursor twice`);
+      params = { ...params, after: page.next };
     }
-    return lookupHits(await this.native!.lookup(index, { key }, this.o));
   }
 
   async search(aggregate: string, body: Json): Promise<Array<[Json, number]>> {
@@ -1063,8 +1139,8 @@ function writeBody(fields: Json, add: Json): Json {
 
 function patchBody<M>(t: ModelType<M>, p: PatchOf<object, object>): Json {
   return writeBody(
-    encodeFields(t.decl, (p.set ?? {}) as Record<string, unknown>),
-    encodeFields(t.decl, (p.add ?? {}) as Record<string, unknown>, {}, false),
+    encodeFields(t.decl, (p.set ?? {}) as Record<string, unknown>, {}, true, "refuse"),
+    encodeFields(t.decl, (p.add ?? {}) as Record<string, unknown>, {}, false, "refuse"),
   );
 }
 
@@ -1082,6 +1158,19 @@ function insertOp<M, N>(c: CollPath<M, N>, n: N, position?: Position): [Path, Js
           ? { before: `${level ?? ""}~${position.before}` }
           : { after: `${level ?? ""}~${position.after}` };
   return [level === undefined ? c.path : c.path.level(level), body];
+}
+
+/** The operation of a `put`: an insert's fields, and `null` for every optional field the node
+ *  does not give (left out, or `undefined`), because a put of a node that exists writes the whole
+ *  node and clears them (OliviaDB/oliviadb#256); on a node that does not exist `null` leaves the
+ *  field absent. */
+function putOp<M, N>(c: CollPath<M, N>, n: N): [Path, Json] {
+  const [path, body] = insertOp(c, n);
+  const fields = body.fields as Json;
+  for (const [prop, def] of Object.entries(c.type.decl)) {
+    if (def.optional && !def.cases && !(def.name in fields) && !(prop in c.type.key)) fields[def.name] = null;
+  }
+  return [path, body];
 }
 
 /** A write's answer. */
@@ -1137,7 +1226,7 @@ export interface GetOptions {
   /** At most this many children of every listing in the subtree. */
   each?: number;
   /** At a version. */
-  asOf?: U64;
+  asOf?: Version;
 }
 
 export interface ListOptions<W = never> {
@@ -1151,7 +1240,7 @@ export interface ListOptions<W = never> {
   to?: unknown;
   prefix?: unknown;
   limit?: number;
-  asOf?: U64;
+  asOf?: Version;
 }
 
 /** A listing that a tree read cut (by `each`, or by the 1000 nodes of a tree) and where it goes on. */
@@ -1264,7 +1353,7 @@ function listParams(o: ListOptions<unknown>): Record<string, string> {
   if (o.to !== undefined) p.to = cursor(o.to);
   if (o.prefix !== undefined) p.prefix = cursor(o.prefix);
   if (o.limit !== undefined) p.limit = String(o.limit);
-  if (o.asOf !== undefined) p.as_of = String(o.asOf);
+  if (o.asOf !== undefined) p.as_of = asVersion(o.asOf).toString();
   return p;
 }
 
@@ -1299,7 +1388,7 @@ function getParams(o: GetOptions): Record<string, string> {
   const p: Record<string, string> = {};
   if (o.tree) p.tree = "true";
   if (o.each !== undefined) p.each = String(o.each);
-  if (o.asOf !== undefined) p.as_of = String(o.asOf);
+  if (o.asOf !== undefined) p.as_of = asVersion(o.asOf).toString();
   return p;
 }
 
@@ -1340,7 +1429,7 @@ export interface RangeOptions {
   /** A page's `next`, as `{ next }`. */
   after?: unknown;
   limit?: number;
-  asOf?: U64;
+  asOf?: Version;
 }
 
 /** One page of an index range. */
@@ -1359,7 +1448,7 @@ function rangeParams(k: Many<unknown>, o: RangeOptions): Record<string, string> 
   if (o.prefix !== undefined) p.prefix = enc(o.prefix);
   if (o.after !== undefined) p.after = cursor(o.after);
   if (o.limit !== undefined) p.limit = String(o.limit);
-  if (o.asOf !== undefined) p.as_of = String(o.asOf);
+  if (o.asOf !== undefined) p.as_of = asVersion(o.asOf).toString();
   return p;
 }
 
@@ -1487,7 +1576,7 @@ export class Db {
     const body: Json = { paths: paths.map((p) => p.path.text) };
     if (o.tree) body.tree = true;
     if (o.each !== undefined) body.each = o.each;
-    if (o.asOf !== undefined) body.as_of = String(o.asOf);
+    if (o.asOf !== undefined) body.as_of = asVersion(o.asOf).toString();
     const v = await this.conn.batchGet(body);
     const results = v.results;
     if (!Array.isArray(results) || results.length !== paths.length)
@@ -1790,7 +1879,11 @@ export class Db {
   }
 
   /** Insert many nodes: cut into chunks (default 100, at most 1000), each chunk one transaction
-   *  (`POST /v1/txn`), all or none, so a failed chunk fails its nodes together. A chunk must fit the profile's
+   *  (`POST /v1/txn`), all or none, so a failed chunk fails its nodes together. Under the
+   *  default `txn scope aggregate` a transaction may write one aggregate record only: a chunk that
+   *  holds several roots is refused (403, nothing applied) and is then sent again as one transaction
+   *  for each run of nodes of the same root (so give the nodes grouped by root, a root with its
+   *  children, to fill the transactions; the later chunks are cut that way at once). A chunk must fit the profile's
    *  bound on a transaction (`txn scope ... max N records`): a larger one is refused (413) and its
    *  nodes fail, so set `chunk` to the bound. Gives the outcome of
    *  every node, in the order given. By default the chunks go one after another and the first failed
@@ -1811,31 +1904,37 @@ export class Db {
       ops.push({ op: "insert", path: path.text, ...body });
     }
     const size = Math.max(1, Math.min(o.chunk ?? 100, 1000));
-    const chunks: Json[][] = [];
-    for (let i = 0; i < ops.length; i += size) chunks.push(ops.slice(i, i + size));
-    const outcomes = Array.from<ItemOutcome | undefined>({ length: chunks.length });
+    const paths = ops.map((x) => String(x.path));
+    const results = Array.from<ItemOutcome | undefined>({ length: ops.length });
     const concurrency = Math.max(1, o.concurrency ?? 1);
+    const byRoot = { value: false };
     let next = 0;
     let stop = false;
     const worker = async (): Promise<void> => {
       for (;;) {
         if ((concurrency === 1 && stop) || o.signal?.aborted) return;
-        const i = next++;
-        if (i >= chunks.length) return;
-        try {
-          await this.conn.txn({ ops: chunks[i] });
-          outcomes[i] = { inserted: true, sent: true };
-        } catch (error) {
-          stop = true;
-          outcomes[i] = { inserted: false, sent: true, error };
+        const a = next;
+        next += size;
+        if (a >= ops.length) return;
+        const sent = await sendBatch(
+          paths,
+          a,
+          Math.min(a + size, ops.length),
+          (s, e) => this.conn.txn({ ops: ops.slice(s, e) }),
+          byRoot,
+          concurrency === 1,
+        );
+        for (const r of sent) {
+          if (!r.sent) continue;
+          if (r.error !== undefined) stop = true;
+          for (let k = r.start; k < r.end; k++)
+            results[k] =
+              r.error === undefined ? { inserted: true, sent: true } : { inserted: false, sent: true, error: r.error };
         }
       }
     };
-    await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, chunks.length)) }, worker));
-    const out: ItemOutcome[] = [];
-    chunks.forEach((ch, i) => {
-      for (let k = 0; k < ch.length; k++) out.push(outcomes[i] ?? { inserted: false, sent: false });
-    });
+    await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, Math.ceil(ops.length / size))) }, worker));
+    const out: ItemOutcome[] = results.map((x) => x ?? { inserted: false, sent: false });
     return { items: out, inserted: out.filter((x) => x.inserted).length, allInserted: out.every((x) => x.inserted) };
   }
 
@@ -1844,7 +1943,7 @@ export class Db {
    *  both; the node is named by the key in `n`. A write that was sent and got no answer is not sent
    *  again (`OutcomeUnknownError`); read the node before writing it again. */
   async put<M, N>(c: CanPut<M, N>, n: NoInfer<N>): Promise<Written> {
-    const [path, body] = insertOp(c, n);
+    const [path, body] = putOp(c, n);
     return written(await this.conn.txn({ ops: [{ op: "put", path: path.text, ...body }] }));
   }
 
@@ -1868,6 +1967,7 @@ export class Db {
    */
   async watch<C>(paths: CanWatch<C> | CanWatch<C>[], o: { from?: string; limit?: number } = {}): Promise<Changes<C>> {
     const ws = Array.isArray(paths) ? paths : [paths];
+    refuseLiteralStar(ws);
     const v = await this.conn.changes(
       ws.map((w) => w.path.text),
       o.from ?? "now",
@@ -1885,9 +1985,10 @@ export class Db {
    *  stops (the stream is then cancelled). Over HTTP, read batches with `watch`. */
   async *watchStream<C>(
     paths: CanWatch<C> | CanWatch<C>[],
-    o: { from?: string; signal?: AbortSignal } = {},
+    o: { from?: string; signal?: AbortSignal; highWaterMark?: number } = {},
   ): AsyncGenerator<Change<C>> {
     const ws = Array.isArray(paths) ? paths : [paths];
+    refuseLiteralStar(ws);
     const types = Object.assign({}, ...ws.map((w) => w.watchTypes())) as Record<
       string,
       readonly [string, ModelType<unknown>]
@@ -1896,6 +1997,7 @@ export class Db {
       ws.map((w) => w.path.text),
       o.from ?? "now",
       o.signal,
+      o.highWaterMark,
     ))
       yield await this.decoded((l) => changeOf<C>(c, types, l));
   }
@@ -1909,10 +2011,10 @@ export class Db {
    */
   async *changes<C>(
     paths: CanWatch<C> | CanWatch<C>[],
-    o: { from?: string; limit?: number; pollMs?: number; signal?: AbortSignal } = {},
+    o: { from?: string; limit?: number; pollMs?: number; signal?: AbortSignal; highWaterMark?: number } = {},
   ): AsyncGenerator<Change<C>> {
     if (this.conn.isNative) {
-      yield* this.watchStream(paths, { from: o.from, signal: o.signal });
+      yield* this.watchStream(paths, { from: o.from, signal: o.signal, highWaterMark: o.highWaterMark });
       return;
     }
     let from = o.from ?? "now";
@@ -1972,7 +2074,7 @@ export class Db {
   }
 
   /** A node of any type, by an untyped path. */
-  async getUntyped(p: Path, o: { tree?: boolean; asOf?: U64 } = {}): Promise<Node> {
+  async getUntyped(p: Path, o: { tree?: boolean; asOf?: Version } = {}): Promise<Node> {
     return untyped(await this.conn.read(p, getParams(o), false));
   }
 
@@ -2123,7 +2225,7 @@ export class Txn {
   /** An update when the node exists, an insert when it does not (`Written.op` of the transaction's
    *  answer: `ops[i]`). */
   put<M, N>(c: CanPut<M, N>, n: NoInfer<N>): void {
-    const [path, body] = insertOp(c, n);
+    const [path, body] = putOp(c, n);
     this.push({ op: "put", path: path.text, ...body });
   }
 
@@ -2133,14 +2235,20 @@ export class Txn {
     this.push({ op: "insert", path: c.path.level(`$${b.name}`).text, ...body });
   }
   /** The transaction applies only if the node is as it was at version `v` (412 otherwise). */
-  unchangedSince<M>(p: NodePath<M>, v: U64): void {
-    this.push({ op: "unchanged", path: p.path.text, since: toJson(BigInt(v)) });
+  unchangedSince<M>(p: NodePath<M>, v: Version): void {
+    this.push({ op: "unchanged", path: p.path.text, since: toJson(asVersion(v)) });
   }
   /**
    * Read the node, give its model to `f` to change, and write back the fields `f` changed, on
    * the condition that the node is unchanged since the read (a 412 runs the transaction again).
+   *
+   * `f` may change only what an update can write: the fields the patch type `P` grants (the other
+   * properties of `m` are `readonly`, so `m.status = ...` does not compile when the profile does
+   * not grant it). A change to a key, a path or a child listing cannot be expressed as an update
+   * and throws `RequestRefusedError` instead of being dropped. An optional field set to `null`
+   * (or `undefined`) is cleared; a required one set to `undefined` throws.
    */
-  async updateChecked<M, P>(p: CanGet<M> & CanUpdate<M, P>, f: (m: M) => M | void): Promise<void> {
+  async updateChecked<M, P>(p: CanGet<M> & CanUpdate<M, P>, f: (m: Editable<M, P>) => M | void): Promise<void> {
     if (this.sealed) throw new TxnClosedError();
     this.pending++;
     try {
@@ -2154,14 +2262,43 @@ export class Txn {
     const { model, version } = await this.db.getVersioned(p);
     const before = encodeFields(p.type.decl, pick(model, p.type.writable));
     const copy = structuredCloneModel(model);
-    const after = f(copy) ?? copy;
+    const after = (f(copy) ?? copy) as Record<string, unknown>;
+    const original = model as Record<string, unknown>;
+    // What `f` changed outside the writable fields, or added, cannot be written by an update.
+    for (const prop of new Set([...Object.keys(original), ...Object.keys(after)])) {
+      if (p.type.writable.includes(prop)) continue;
+      if (!sameValue(original[prop], after[prop]))
+        throw new RequestRefusedError(
+          `updateChecked: ${JSON.stringify(prop)} cannot be changed by an update (a key, a path, a child listing or a field the profile does not show); the change would have been dropped`,
+        );
+    }
     const now = encodeFields(p.type.decl, pick(after, p.type.writable));
+    for (const prop of p.type.writable) {
+      const def = p.type.decl[prop];
+      if (def && !def.cases && original[prop] !== undefined && after[prop] === undefined) {
+        if (!def.optional)
+          throw new RequestRefusedError(`updateChecked: ${def.name} is required and cannot be removed`);
+        now[def.name] = null; // an optional field the function removed is cleared (OliviaDB/oliviadb#338)
+      }
+    }
     const changed = Object.fromEntries(
       Object.entries(now).filter(([k, x]) => JSON.stringify(before[k]) !== JSON.stringify(x)),
     );
     this.unchangedSince(p, version);
     if (Object.keys(changed).length > 0) this.push({ op: "update", path: p.path.text, fields: changed });
   }
+}
+
+/** The model `updateChecked`'s function gets: the fields the patch type grants can be assigned,
+ *  the others are `readonly`. */
+export type Editable<M, P> = Readonly<Omit<M, GrantedKeys<M, P>>> & Pick<M, GrantedKeys<M, P>>;
+type GrantedKeys<M, P> =
+  P extends PatchOf<infer S, infer A> ? keyof M & (keyof NonNullable<S> | keyof NonNullable<A>) : never;
+
+function sameValue(a: unknown, b: unknown): boolean {
+  const j = (x: unknown) =>
+    JSON.stringify(x, (_k, v) => (typeof v === "bigint" ? `${v}n` : (v as unknown))) ?? "undefined";
+  return j(a) === j(b);
 }
 
 function pick(m: unknown, props: readonly string[]): Record<string, unknown> {

@@ -1,35 +1,71 @@
 {
   "name": "@olivia-db/client",
-  "version": "0.5.2",
+  "version": "0.5.4",
   "description": "Client for OliviaDB's network API: agent memory and layer-1 reads, and the native protocol (Node.js)",
   "license": "Apache-2.0",
   "type": "module",
-  "main": "dist/index.js",
-  "types": "dist/index.d.ts",
+  "main": "dist/cjs/index.js",
+  "types": "dist/cjs/index.d.ts",
   "exports": {
     ".": {
-      "types": "./dist/index.d.ts",
-      "default": "./dist/index.js"
+      "import": {
+        "types": "./dist/index.d.ts",
+        "default": "./dist/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
     },
     "./native": {
-      "types": "./dist/native.d.ts",
-      "default": "./dist/native.js"
+      "import": {
+        "types": "./dist/native.d.ts",
+        "default": "./dist/native.js"
+      },
+      "require": {
+        "types": "./dist/cjs/native.d.ts",
+        "default": "./dist/cjs/native.js"
+      }
     },
     "./testing": {
-      "types": "./dist/testing.d.ts",
-      "default": "./dist/testing.js"
+      "import": {
+        "types": "./dist/testing.d.ts",
+        "default": "./dist/testing.js"
+      },
+      "require": {
+        "types": "./dist/cjs/testing.d.ts",
+        "default": "./dist/cjs/testing.js"
+      }
     },
     "./dsl": {
-      "types": "./dist/dsl.d.ts",
-      "default": "./dist/dsl.js"
+      "import": {
+        "types": "./dist/dsl.d.ts",
+        "default": "./dist/dsl.js"
+      },
+      "require": {
+        "types": "./dist/cjs/dsl.d.ts",
+        "default": "./dist/cjs/dsl.js"
+      }
     },
     "./schema": {
-      "types": "./dist/schema.d.ts",
-      "default": "./dist/schema.js"
+      "import": {
+        "types": "./dist/schema.d.ts",
+        "default": "./dist/schema.js"
+      },
+      "require": {
+        "types": "./dist/cjs/schema.d.ts",
+        "default": "./dist/cjs/schema.js"
+      }
     },
     "./schema/tools": {
-      "types": "./dist/schema-tools.d.ts",
-      "default": "./dist/schema-tools.js"
+      "import": {
+        "types": "./dist/schema-tools.d.ts",
+        "default": "./dist/schema-tools.js"
+      },
+      "require": {
+        "types": "./dist/cjs/schema-tools.d.ts",
+        "default": "./dist/cjs/schema-tools.js"
+      }
     }
   },
   "files": [
@@ -46,7 +82,7 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.build.cjs.json && node -e \"import('node:fs').then((f) => f.writeFileSync('dist/cjs/package.json', '{\\\"type\\\": \\\"commonjs\\\"}\\n'))\"",
     "prepack": "npm run build",
     "typecheck": "tsc -p .",
     "test": "node --test --test-concurrency=1 test/*.test.ts"
@@ -56,5 +92,24 @@
   },
   "bin": {
     "oliviadb-schema": "dist/schema-cli.js"
+  },
+  "typesVersions": {
+    "*": {
+      "native": [
+        "dist/cjs/native.d.ts"
+      ],
+      "testing": [
+        "dist/cjs/testing.d.ts"
+      ],
+      "dsl": [
+        "dist/cjs/dsl.d.ts"
+      ],
+      "schema": [
+        "dist/cjs/schema.d.ts"
+      ],
+      "schema/tools": [
+        "dist/cjs/schema-tools.d.ts"
+      ]
+    }
   }
 }

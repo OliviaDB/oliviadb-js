@@ -36,6 +36,31 @@ export type Json = Record<string, unknown>;
  */
 export type U64 = number | string | bigint;
 
+/**
+ * A version (a hybrid logical clock value, about 1.2e17): a `bigint`, or its decimal text. Never a
+ * `number`: every version is above 2^53 - 1 and a number would round it, so `Number(etag)` and
+ * `Date.now()` are refused by the type and, for a caller without types, by {@link asVersion}
+ * (OliviaDB/oliviadb#349; the opaque `Version` class is planned for 0.6.0).
+ */
+export type Version = bigint | string;
+
+/** A version as a bigint (exact); throws `TypeError` for a `number` and `RangeError` for text that is
+ *  not a non-negative decimal integer. */
+export function asVersion(v: unknown): bigint {
+  if (typeof v === "bigint") {
+    if (v < 0n) throw new RangeError(`a version is not negative: ${v}`);
+    return v;
+  }
+  if (typeof v === "string" && /^[0-9]+$/.test(v)) return BigInt(v);
+  if (typeof v === "number")
+    throw new TypeError(
+      `a version is a bigint or its decimal text, not the number ${v}: a number rounds above 2^53 - 1 (use BigInt(text) or the text itself)`,
+    );
+  throw new RangeError(
+    `a version is a bigint or decimal text, not ${typeof v === "string" ? JSON.stringify(v) : typeof v}`,
+  );
+}
+
 /** A U64 from a result as a bigint (exact). */
 export function u64(v: U64): bigint {
   return typeof v === "bigint" ? v : BigInt(v);

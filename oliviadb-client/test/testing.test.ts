@@ -3,11 +3,13 @@
 // needs Docker and OLIVIADB_IMAGE (an image of the core server) and is skipped without.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { OliviaDbContainer, ndjsonOperations } from "../src/testing.ts";
+import { ForbiddenError } from "../src/index.ts";
+import { OliviaDbContainer, loadNdjson, ndjsonOperations } from "../src/testing.ts";
 
 const schema = fileURLToPath(new URL("../../tools/sdk.olv", import.meta.url));
 const image = process.env.OLIVIADB_IMAGE ?? "";
@@ -63,6 +65,64 @@ test("ndjson skips blank and comment lines and names a bad line", () => {
   );
   assert.throws(() => ndjsonOperations('{"a":1}\n{oops\n'), /line 2/);
   assert.throws(() => ndjsonOperations("[1]\n"), /line 1.*object/);
+});
+
+// OliviaDB/oliviadb#269: the default `txn scope aggregate` refuses a transaction that writes two
+// aggregate records (403, nothing applied), so a fixture of several roots was refused whole.
+function scopeAggregateClient(scopeAggregate = true) {
+  const txns: string[][] = [];
+  const client = {
+    request: async (_m: string, _p: string, body: { ops: { path: string }[] }) => {
+      const paths = body.ops.map((o) => o.path);
+      txns.push(paths);
+      if (scopeAggregate && new Set(paths.map((p) => p.split("/").slice(0, 2).join("/"))).size > 1)
+        throw new ForbiddenError(403, { type: "forbidden", detail: "one transaction writes two roots" });
+    },
+  };
+  return { client: client as never, txns };
+}
+const line = (path: string) => `{"op":"insert","path":"${path}","fields":{}}`;
+const fixtureLines = [
+  "Customer/C1",
+  "Customer/C1/Account/A1",
+  "Customer/C1/Account/A2",
+  "Customer/C2",
+  "Customer/C2/Account/B1",
+  "Customer/C1/Account/A3",
+].map(line);
+
+test("loadNdjson: a fixture of several roots loads under txn scope aggregate", async () => {
+  const { client, txns } = scopeAggregateClient();
+  assert.equal(await loadNdjson(client, fixtureLines.join("\n") + "\n"), 6);
+  assert.deepEqual(txns.slice(1), [
+    ["Customer/C1", "Customer/C1/Account/A1", "Customer/C1/Account/A2"],
+    ["Customer/C2", "Customer/C2/Account/B1"],
+    ["Customer/C1/Account/A3"],
+  ]);
+});
+
+test("loadNdjson: batches stay whole where the scope allows it; a batch is at most batchSize", async () => {
+  const open = scopeAggregateClient(false);
+  await loadNdjson(open.client, fixtureLines.join("\n") + "\n", 4);
+  assert.deepEqual(
+    open.txns.map((t) => t.length),
+    [4, 2],
+  );
+  const { client, txns } = scopeAggregateClient();
+  await loadNdjson(client, fixtureLines.join("\n") + "\n", 3);
+  assert.deepEqual(
+    txns.map((t) => t.length),
+    [3, 3, 2, 1],
+  );
+});
+
+test("loadNdjson: a refusal that is not about the scope names its line", async () => {
+  const client = {
+    request: async () => {
+      throw new ForbiddenError(403, { type: "forbidden", detail: "no grant" });
+    },
+  };
+  await assert.rejects(loadNdjson(client as never, fixtureLines.join("\n") + "\n"), /fixture lines from 1: .*no grant/);
 });
 
 test("live: fresh tenants are isolated and a fixture seeds one", { skip: image === "" }, async () => {
@@ -172,6 +232,41 @@ test("live: an ephemeral container forgets its data at a restart of the server",
     }
     assert.ok(gone, "the data is gone after a restart");
     await assert.rejects(db.restartWith(), /forgets its data/);
+  } finally {
+    db.stop();
+  }
+});
+
+// OliviaDB/oliviadb#119: the host ports and the Docker name can be given. `docker create` takes
+// `--name` and `-p host:container` (Docker CLI reference, `docker container create`); no Docker needed.
+test("the host ports and the container name reach docker create", () => {
+  const plain = new OliviaDbContainer("img", { schema });
+  assert.ok(!plain.createArgs(21100, 21101).includes("--name"));
+  const db = new OliviaDbContainer("img", { schema, ports: { http: 21100, native: 21101 }, name: "ledger-it-1" });
+  const args = db.createArgs(21100, 21101);
+  assert.deepEqual(args.slice(args.indexOf("--name"), args.indexOf("--name") + 2), ["--name", "ledger-it-1"]);
+  assert.ok(args.includes("127.0.0.1:21100:8443") && args.includes("127.0.0.1:21101:7655"), args.join(" "));
+  new OliviaDbContainer("img", { portRange: { from: 21100, to: 21200 } }).name("a.b_c-1");
+});
+
+test("bad ports, ranges and names are refused, and so is a change after start", () => {
+  assert.throws(() => new OliviaDbContainer("img").ports(0, 1), /not a port/);
+  assert.throws(() => new OliviaDbContainer("img").ports(8000, 8000), /differ/);
+  assert.throws(() => new OliviaDbContainer("img").portRange(21100, 21101), /two ports/);
+  assert.throws(() => new OliviaDbContainer("img").name("/bad name"), /container name/);
+});
+
+test("live: the container takes the ports and the name that were given", { skip: image === "" }, async () => {
+  const name = `olv-ts-${process.pid}`;
+  const db = new OliviaDbContainer(image, { schema, name, portRange: { from: 21300, to: 21400 } });
+  db.addKey("teller");
+  await db.start();
+  try {
+    assert.ok(db.nativePort >= 21300 && db.nativePort < 21400);
+    const ps = spawnSync("docker", ["ps", "--filter", `name=^${name}$`, "--format", "{{.Names}}"], {
+      encoding: "utf8",
+    });
+    assert.equal(ps.stdout.trim(), name);
   } finally {
     db.stop();
   }

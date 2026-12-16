@@ -46,6 +46,52 @@ test("db.put sends one put op and reports what the server did", async () => {
   }
 });
 
+// OliviaDB/oliviadb#256: a put of a node that exists writes the whole node, so an optional field
+// given as `null` or `undefined`, or left out, is cleared (sent as null, as the Python client does);
+// before, it was left out of the body and the old value stayed.
+const person = {
+  type: "Person",
+  layout: "sha256:00",
+  numbered: [],
+  key: { id: { name: "id", conv: V.str, required: true } },
+  twin: false,
+  fields: {},
+  writable: [],
+  children: {},
+  decl: {
+    name: { name: "name", conv: V.str, required: true },
+    phone: { name: "phone", conv: V.str, required: false, optional: true },
+    note: { name: "note", conv: V.str, required: false, optional: true },
+  },
+} as never;
+const people = { type: person, path: Path.root("Person") } as unknown as CanPut<
+  unknown,
+  { id: string; name: string; phone?: string | null; note?: string | null }
+>;
+
+test("db.put clears an optional field that is null, undefined or left out", async () => {
+  const { db, sent } = fixture(["update"]);
+  await db.put(people, { id: "a", name: "Ann", phone: undefined, note: "n" });
+  await db.put(people, { id: "a", name: "Ann", phone: null });
+  assert.deepEqual(sent[0].body, {
+    ops: [{ op: "put", path: "Person/a", fields: { name: "Ann", note: "n", phone: null } }],
+  });
+  assert.deepEqual(sent[1].body, {
+    ops: [{ op: "put", path: "Person/a", fields: { name: "Ann", phone: null, note: null } }],
+  });
+});
+
+test("t.put in a transaction clears the optional fields it leaves out; an insert leaves them alone", async () => {
+  const { db, sent } = fixture(["update", "insert"]);
+  await db.txn((t) => {
+    t.put(people, { id: "a", name: "Ann" });
+    t.insert(people as never, { id: "b", name: "Bob" });
+  });
+  const ops = (sent[0].body as { ops: { op: string; fields: unknown }[] }).ops;
+  assert.deepEqual(ops[0].fields, { name: "Ann", phone: null, note: null });
+  assert.deepEqual(ops[1].fields, { name: "Bob" });
+});
+
 test("t.put in a transaction: ops tells each operation's result", async () => {
   const { db, sent } = fixture(["update", "insert"]);
   const w = await db.txn((t) => {

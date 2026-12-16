@@ -1074,6 +1074,13 @@ export { describe as decodeDescribe };
 class Queue<T> {
   private items: T[] = [];
   private waiting: Array<(v: T) => void> = [];
+  /** The most items kept for a reader that is not waiting (undefined: no bound). */
+  limit: number | undefined;
+  /** Set when the bound was reached: what came later was dropped. */
+  overflowed = false;
+  get length(): number {
+    return this.items.length;
+  }
   push(v: T): void {
     const w = this.waiting.shift();
     if (w) w(v);
@@ -1118,6 +1125,30 @@ function problem(body: Uint8Array): OliviaDbError {
 }
 
 const ALPN = "oliviadb/1";
+
+/** How many change frames a change stream keeps for a reader that is not waiting for one
+ *  (`highWaterMark` of {@link NativeClient.changes}). The native protocol has no per-stream credit
+ *  yet, so a reader that stays behind would grow the client's memory without limit; at the bound
+ *  the stream is cancelled and its iteration throws a 503 `change buffer full`, after the frames
+ *  already kept (OliviaDB/oliviadb#310). */
+export const CHANGE_BUFFER = 4096;
+
+/** The ERROR frame body of a stream that outran its bound: status, then the problem document. */
+function overflowBody(limit: number): Uint8Array {
+  const b: number[] = [503 >> 8, 503 & 255];
+  putLp(
+    b,
+    enc.encode(
+      JSON.stringify({
+        type: "https://olivia-db.com/problems/change-buffer-full",
+        title: "change buffer full",
+        status: 503,
+        detail: `change buffer full (${limit} frames not yet read): the stream was cancelled; open it again from the position of the last change read`,
+      }),
+    ),
+  );
+  return Uint8Array.from(b);
+}
 
 /** The default time a request waits for its answer, in milliseconds. */
 export const REQUEST_TIMEOUT_MS = 30_000;
@@ -1439,7 +1470,7 @@ export class NativeClient {
     const hello: number[] = [0, 1, 0, 1];
     putVarint(hello, 1);
     putLp(hello, enc.encode("client"));
-    putLp(hello, enc.encode("oliviadb-js 0.5.2"));
+    putLp(hello, enc.encode("oliviadb-js 0.5.4"));
     const auth: number[] = [];
     putLp(auth, enc.encode(scheme));
     putLp(auth, enc.encode(credential));
@@ -1523,7 +1554,19 @@ export class NativeClient {
       m.delete(new Rd(body).varint());
       this.descs = m;
     } else {
-      this.streams.get(stream)?.push({ op, flags, body, descs: this.descs });
+      const q = this.streams.get(stream);
+      if (q === undefined || q.overflowed) return;
+      if (q.limit !== undefined && q.length >= q.limit) {
+        // A change stream whose reader is behind: end it (the frames kept stay readable) rather
+        // than grow, and tell the server to stop sending.
+        q.overflowed = true;
+        q.push({ op: OP.ERROR, flags: 0, body: overflowBody(q.limit), descs: this.descs });
+        const c = new Uint8Array(4);
+        new DataView(c.buffer).setUint32(0, stream);
+        if (this.closedWhy === undefined) this.sock.write(frame(OP.CANCEL, 0, c));
+        return;
+      }
+      q.push({ op, flags, body, descs: this.descs });
     }
   }
 
@@ -1851,9 +1894,17 @@ export class NativeClient {
 
   /** The change stream of native aggregates under `paths`, from a position (`start`, `now` or
    *  a record's): its records as they come, until the iteration stops (the stream is then
-   *  cancelled). */
-  async *changes(paths: string[], from: string, o: { signal?: AbortSignal } = {}): AsyncGenerator<Change> {
+   *  cancelled). At most `highWaterMark` frames (default {@link CHANGE_BUFFER}) are kept for a
+   *  reader that is not waiting; when it falls further behind, the iteration yields the frames
+   *  kept, then throws `OliviaDbError` 503 `change buffer full` and the stream is cancelled on the
+   *  server: open it again from the position of the last change read. */
+  async *changes(
+    paths: string[],
+    from: string,
+    o: { signal?: AbortSignal; highWaterMark?: number } = {},
+  ): AsyncGenerator<Change> {
     const [s, q] = await this.send(0x06, "", { path: paths.join(" "), from }, new Uint8Array());
+    q.limit = Math.max(1, Math.floor(o.highWaterMark ?? CHANGE_BUFFER));
     this.watching.set(s, q);
     // An abort ends the iteration (the stream is cancelled on the server by the `finally`).
     const stop = () => q.push({ op: OP.END, flags: 0, body: new Uint8Array(), descs: this.descs });
@@ -1957,6 +2008,26 @@ export class Change {
     if (!op) throw new NativeProtocolError("change op");
     const id = hex(r.take(16));
     const parent = r.str();
+    if (cflags & 4) {
+      // The data subject was erased: no node, so its identity follows the parent (spec
+      // native-protocol.md 6.2: path, type, key as JSON text). The record is the HTTP stream's, with
+      // "erased": true and neither "before" nor "after".
+      const path = r.str();
+      const type = r.str();
+      const nodeKey = JSON.parse(r.str()) as Json;
+      return {
+        key: id,
+        position,
+        collection: path.split("/")[0],
+        path,
+        type,
+        node_key: nodeKey,
+        op,
+        version: intJson(version),
+        layout: null,
+        erased: true,
+      };
+    }
     const sides: Array<[number, Json, Desc]> = [];
     for (const bit of [1, 2]) {
       if (cflags & bit) {
@@ -2162,6 +2233,10 @@ export class ReconnectingNativeClient {
   txn(body: Json, o?: RequestOptions): Promise<[number, Json]> {
     return this.call((c) => c.txn(body, o));
   }
+  /** `count=true` read of a listing or (`lookup`) an index, as {@link NativeClient.count}; a read, sent again on a new connection. */
+  count(lookup: boolean, path: string, params: Record<string, string>, o?: RequestOptions): Promise<[number, Json]> {
+    return this.call((c) => c.count(lookup, path, params, o));
+  }
   batchGet(body: Json, o?: RequestOptions): Promise<[number, Json]> {
     return this.call((c) => c.batchGet(body, o));
   }
@@ -2169,7 +2244,11 @@ export class ReconnectingNativeClient {
     return this.call((c) => c.write(method, path, body, o));
   }
   /** The change stream on one connection: it does not resume on another after a restart. */
-  async *changes(paths: string[], from: string, o: { signal?: AbortSignal } = {}): AsyncGenerator<Change> {
+  async *changes(
+    paths: string[],
+    from: string,
+    o: { signal?: AbortSignal; highWaterMark?: number } = {},
+  ): AsyncGenerator<Change> {
     yield* (await this.connection()).changes(paths, from, o);
   }
   layoutFields(id: string): ReadonlyArray<readonly [number, string, string]> | undefined {

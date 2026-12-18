@@ -21,16 +21,17 @@ npx prettier --check .
 step "live server"
 python3 -m unittest tools/test_free_port.py  # the test server's port (tools/free_port.py)
 . tools/test-server.sh
+. tools/embedded-lib.sh
 step tests
 npm test --workspaces
 step "native example"
 node examples/native-shelf.ts
 step packages
 # Each package ships its built code, declarations and sources, nothing else.
-for w in oliviadb-client adapters/ai-sdk adapters/mastra; do
+for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph adapters/mastra; do
   files=$(cd "$w" && npm pack --dry-run --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(sorted(f["path"] for f in json.load(sys.stdin)[0]["files"])))')
   for f in $files; do
-    case "$f" in dist/*|src/*|package.json|README.md|LICENSE) ;; *) echo "package $w ships $f"; exit 1 ;; esac
+    case "$f" in dist/*|src/*|native/*|package.json|README.md|LICENSE) ;; *) echo "package $w ships $f"; exit 1 ;; esac
   done
   case " $files " in *" dist/index.js "*) ;; *) echo "package $w lacks dist/index.js"; exit 1 ;; esac
   echo "$w: $files"

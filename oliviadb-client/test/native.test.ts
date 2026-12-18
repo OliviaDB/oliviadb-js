@@ -329,3 +329,58 @@ test("trimmed fixed strings read as their text", () => {
   assert.throws(() => trimmed(d, Uint8Array.from([7, 97])), NativeProtocolError);
   assert.throws(() => trimmed(d, Uint8Array.from([2, 97, 98, 0, 0])), NativeProtocolError);
 });
+
+test("find is route 0x15 with by and key (spec native-protocol.md)", { timeout: 5000 }, async () => {
+  const seen: Buffer[] = [];
+  function frame(op: number, stream: number, body: Buffer): Buffer {
+    const header = Buffer.alloc(10);
+    header.writeUInt32BE(6 + body.length);
+    header[4] = op;
+    header.writeUInt32BE(stream, 6);
+    return Buffer.concat([header, body]);
+  }
+  const server = createServer((socket) => {
+    let buf = Buffer.alloc(0);
+    socket.on("data", (chunk: Buffer) => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 10 && buf.length >= 4 + buf.readUInt32BE()) {
+        const end = 4 + buf.readUInt32BE();
+        const stream = buf.readUInt32BE(6);
+        if (buf[4] === 1) {
+          socket.write(frame(2, stream, Buffer.from([0, 1, 4, 116, 101, 115, 116, 0, 16, 0, 0, 0])));
+        } else if (buf[4] === 3) {
+          socket.write(frame(4, stream, Buffer.from([1, 116, 1, 112])));
+        } else if (buf[4] === 0x10) {
+          seen.push(buf.subarray(10, end));
+          const j = '{"index":"i","results":[]}';
+          socket.write(frame(0x13, stream, Buffer.concat([Buffer.from([0, 200, j.length]), Buffer.from(j)])));
+        }
+        buf = buf.subarray(end);
+      }
+    });
+  });
+  await new Promise<void>((ready) => server.listen(0, "127.0.0.1", ready));
+  try {
+    const n = await NativeClient.connectTcp("127.0.0.1", (server.address() as AddressInfo).port, "token", "test");
+    try {
+      assert.deepEqual(await n.find("Shelf/Book", ["isbn"], ["a,b"], { limit: "5" }), [
+        200,
+        { index: "i", results: [] },
+      ]);
+      assert.throws(() => n.find("Shelf", ["a", "b"], ["1"]), RangeError);
+      const str = (t: string) => Buffer.concat([Buffer.from([t.length]), Buffer.from(t)]);
+      const want = Buffer.concat([
+        Buffer.from([0x15]),
+        str("Shelf/Book"),
+        Buffer.from([3]),
+        ...["by", "isbn", "key", "a%2Cb", "limit", "5"].map(str),
+        Buffer.from([0]),
+      ]);
+      assert.deepEqual(seen, [want]);
+    } finally {
+      n.close();
+    }
+  } finally {
+    server.close();
+  }
+});

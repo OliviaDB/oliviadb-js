@@ -1,0 +1,42 @@
+{
+  "name": "@olivia-db/embedded",
+  "version": "0.6.0",
+  "description": "The OliviaDB aggregate engine in the Node.js process, for tests and tools (N-API addon)",
+  "license": "Apache-2.0",
+  "homepage": "https://olivia-db.com/",
+  "bugs": {
+    "url": "https://github.com/OliviaDB/oliviadb/issues"
+  },
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "native",
+    "README.md"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OliviaDB/oliviadb-js.git",
+    "directory": "oliviadb-embedded"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p .",
+    "test": "node --test --test-force-exit test/*.test.ts"
+  },
+  "dependencies": {
+    "@olivia-db/client": "0.6.0"
+  }
+}

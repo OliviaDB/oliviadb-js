@@ -1,6 +1,6 @@
 {
   "name": "@olivia-db/ai-sdk",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "description": "OliviaDB memory for the Vercel AI SDK: memory tools, a memory middleware, chat persistence",
   "license": "Apache-2.0",
   "homepage": "https://olivia-db.com/",
@@ -36,7 +36,12 @@
     "test": "node --test --test-force-exit test/*.test.ts"
   },
   "dependencies": {
-    "@olivia-db/client": "0.5.5",
-    "ai": "7.0.188"
+    "@olivia-db/client": "0.6.0"
+  },
+  "peerDependencies": {
+    "ai": ">=7.0.188 <8"
+  },
+  "devDependencies": {
+    "ai": "7.1.4"
   }
 }

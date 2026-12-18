@@ -1,0 +1,29 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# The N-API addon of @olivia-db/embedded (OliviaDB/oliviadb#212), from the core's GitHub Release of
+# the same version: usage tools/natives.sh X.Y.Z (gh with GH_TOKEN). Each platform's archive is
+# checked against the release's SHA256SUMS; liboliviadb_embedded_node goes to
+# oliviadb-embedded/native/<os>-<arch>/embedded.node. Stops when any platform is missing.
+set -eu
+cd "$(dirname "$0")/.."
+v=${1:?usage: tools/natives.sh X.Y.Z}
+tag=v$v
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+rm -rf oliviadb-embedded/native
+gh release download "$tag" --repo OliviaDB/oliviadb --dir "$work" --pattern SHA256SUMS
+for pair in x86_64-unknown-linux-gnu:linux-x86_64 aarch64-unknown-linux-gnu:linux-aarch64 \
+            aarch64-apple-darwin:macos-aarch64 x86_64-apple-darwin:macos-x86_64; do
+  target=${pair%%:*}
+  plat=${pair#*:}
+  archive=oliviadb-$tag-$target.tar.gz
+  gh release download "$tag" --repo OliviaDB/oliviadb --dir "$work" --pattern "$archive"
+  (cd "$work" && grep " \./$archive\$" SHA256SUMS | sha256sum -c -)
+  tar -xzf "$work/$archive" -C "$work"
+  case $plat in macos-*) ext=dylib ;; *) ext=so ;; esac
+  lib=$work/oliviadb-$tag-$target/liboliviadb_embedded_node.$ext
+  [ -f "$lib" ] || { echo "natives: $archive has no liboliviadb_embedded_node.$ext" >&2; exit 1; }
+  mkdir -p "oliviadb-embedded/native/$plat"
+  cp "$lib" "oliviadb-embedded/native/$plat/embedded.node"
+done
+find oliviadb-embedded/native -type f

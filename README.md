@@ -27,7 +27,7 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.5.5
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
@@ -78,7 +78,7 @@ once (`Promise.all`, or several handlers of a server awaiting at the same time).
 | `NativeClient` | yes: each request travels on its own stream and resolves with its own answer | one per process (per server); one per worker thread (`node:worker_threads`): it cannot cross threads | `close()` when the application stops (an open connection keeps Node.js running); a PING every 60 s keeps it open through quiet periods (`keepalive(ms)`); one that ended is not reconnected: requests reject, `closed` is true, connect again |
 | `Db` (typed) | yes | one per process, over one of the two clients | its client's |
 | the `txn` callback's argument | no: it collects one transaction, sent when the callback returns | one per transaction | sent with the transaction |
-| `watchStream` / `changes` iterators | one consumer each | one per watch | stopping the iteration (`break`, `return()`) cancels it |
+| `watchStream` / `changes` iterators (on either transport; over HTTP they poll `GET /v1/changes` every `pollMs`) | one consumer each | one per watch | stopping the iteration (`break`, `return()`) cancels it |
 
 Do not pool clients: fetch keeps its connections, and one native connection carries many
 requests at once. `oliviadb-client/test/concurrency.test.ts` runs transactions and reads on one
@@ -103,6 +103,11 @@ await db.txn((t) => {
 const owner = await db.lookup(Index.cardByPan("5500000000000004")); // Customer | undefined
 ```
 
+Several nodes of different types in one snapshot: `const b = await db.getMany([Customer.key("42"), Posting.key("7", 1n)] as const)`
+types `b.items[0].node` as `Customer | undefined` and `b.items[1].node` as `Posting | undefined`. A comparison in `where` or `check` needs
+at least one of `eq ne gt ge lt le`; a reference or a flag takes `eq`/`ne` only (both are compile errors otherwise,
+`oliviadb-client/test/types-361.test.ts`).
+
 ### Transactions and addresses: what to know
 
 - `db.txn(f)` runs `f` again on a 412, so `f` **may run several times** (`t.attempt` is the number
@@ -115,12 +120,17 @@ const owner = await db.lookup(Index.cardByPan("5500000000000004")); // Customer 
 - A write (update, delete) cannot address an ordered child by position (`{ at: n }`): read the
   child and use its ordinal (`{ ord }`).
 
+A change stream waits for the server's acknowledgement: `NativeClient.changesStarted` and `OliviaDbClient.changeStream` resolve after it, and the typed `Db.watchStarted(paths)` (either protocol) has `start` and `startConfirmed`. Against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false) and the stream behaves as before; the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
+
+`db.list`, `listAll` and `pages` take `cursor`, `from` (inclusive start key) and `order: "desc"`. A certificate the client does not trust is an `UnavailableError` (the request did not reach the server, not retryable), not `OutcomeUnknownError`. `Ref.codecOf<T>()` of `@olivia-db/client/v2` is the reference codec typed to its target.
+
 ## What is here
 
 | Directory | What |
 |---|---|
 | `oliviadb-client/` | `@olivia-db/client`: memory, paths, agent state, native aggregates, change streams, on `fetch`; a list of node URLs with failover to the primary |
 | `adapters/ai-sdk/` | Vercel AI SDK tools |
+| `adapters/langgraph/` | LangGraph.js checkpointer and store (the layout of the Python package) |
 | `adapters/mastra/` | Mastra memory |
 | `docs/adapters.md` | what each adapter maps and how it was measured |
 
@@ -139,23 +149,42 @@ container (the `docker` command, no other package), a client of each protocol pe
 import { OliviaDbContainer } from "@olivia-db/client/testing";
 
 // 1. A container: data survives restartWith(...), for tests of a schema's evolution.
-const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.5", { schema: "ledger.olv" });
+const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.0", { schema: "ledger.olv" });
 db.addKey("teller");
 await db.start();
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restartWith is refused.
-const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.5", { schema: "ledger.olv", ephemeral: true });
+const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.0", { schema: "ledger.olv", ephemeral: true });
 ```
 
 Host ports are random (20000-29999) and the Docker container has no name unless you give them: `ports: { http: 21100,
 native: 21101 }` (on 127.0.0.1) or `portRange: { from: 21100, to: 21200 }`, and `name: "ledger-it-1"`
 (`docker create --name`); the same as `.ports(http, native)`, `.portRange(from, to)` and `.name(name)` before `start()`.
 
-3. **In process:** there is no embedded mode for aggregates in JavaScript (the engine is the server's, in
-   Rust). The in-process mode is the Rust crate `oliviadb-embedded`; here use the ephemeral container, or run the
-   release's `oliviadb-server --config FILE --ephemeral` (`"dir": ":memory:"`) from the test's setup, which needs
-   no Docker.
+3. **A process, no Docker:** `OliviaDbServer` runs the release's `oliviadb-server` binary in its ephemeral mode (the
+   file is `binary` or `OLIVIADB_SERVER_BIN`; `openssl` makes the test certificate). It is ready in a fraction of a
+   second, has the connection side of the container (`http()`, `connect()`, `caFile`, `key`), a port range and a
+   name, and `stop()` stops it and removes its directory:
+
+   ```ts
+   import { OliviaDbServer } from "@olivia-db/client/testing";
+
+   const srv = await OliviaDbServer.start({
+     name: "ledger-it-1",
+     portRange: { from: 21100, to: 21200 },
+     schema: "ledger.olv",
+     principal: "teller",
+   });
+   try {
+     const http = srv.http();
+   } finally {
+     await srv.stop();
+   }
+   ```
+
+   There is no embedded mode for aggregates in JavaScript (the engine is the server's, in Rust); the in-process mode
+   is the Rust crate `oliviadb-embedded`.
 
 ## Checks
 

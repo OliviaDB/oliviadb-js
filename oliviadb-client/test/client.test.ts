@@ -106,3 +106,28 @@ test("transaction times above 2^53 stay exact", { skip }, async () => {
     assert.match(r.text, /Initech/);
   }
 });
+
+// OliviaDB/oliviadb#114: `find Shelf/Book by isbn` is answered by the unique index book_by_isbn of
+// tools/sdk.olv, with the index named in the answer; a field with no index is 422, never a scan.
+// The shelf and the isbn are the ones written here (the example of the client's README).
+test("find asks a type by a field through its index", { skip }, async () => {
+  const oliviadb = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
+  const id = `f${Date.now()}`;
+  const isbn = String(Date.now()).padStart(13, "9");
+  await oliviadb.request("POST", `/v1/aggregates/Shelf/${id}`, { fields: { label: "L", count: 1 } });
+  await oliviadb.request("POST", `/v1/aggregates/Shelf/${id}/Book/${isbn}`, { fields: { title: "T", price: "1.50" } });
+  const found = await oliviadb.find<{ index: string; results: Array<{ path: string }> }>(
+    "Shelf/Book",
+    ["isbn"],
+    [isbn],
+  );
+  assert.equal(found.index, "book_by_isbn");
+  assert.deepEqual(
+    found.results.map((r) => r.path),
+    [`Shelf/${id}/Book/${isbn}`],
+  );
+  await assert.rejects(
+    oliviadb.find("Shelf/Book", ["title"], ["T"]),
+    (e: unknown) => e instanceof OliviaDbError && e.status === 422,
+  );
+});

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { ForbiddenError } from "./index.ts";
+import { ForbiddenError, OliviaDbError } from "./index.ts";
 
 /** The aggregate record a path belongs to: its first two levels (`Customer/C1`). */
 function rootOf(path: string): string {
@@ -33,7 +33,9 @@ export interface BatchResult {
  * Sends the operations `a` to `b` as one transaction (`send(a, b)`). The default profile's
  * `txn scope aggregate` refuses a transaction that writes two aggregate records (403, nothing
  * applied; OliviaDB/oliviadb#269): the operations then go as one transaction for each run of the
- * same root, and `byRoot.value` is set so that later batches are cut that way at once. Gives the
+ * same root, and `byRoot.value` is set so that later batches are cut that way at once. A transaction
+ * above the profile's bound (413 `txn-too-large`, nothing applied; OliviaDB/oliviadb#269) is sent
+ * again in halves, down to one operation, which then fails. Gives the
  * result of every transaction, in order; after a failure the rest is not sent when `stopAtFailure`.
  */
 export async function sendBatch(
@@ -64,6 +66,11 @@ export async function sendBatch(
       if (parts.length > 1) {
         byRoot.value = true;
         todo.splice(i, 1, ...parts.map(([x, y]): [number, number] => [s + x, s + y]));
+        continue;
+      }
+      if (e - s > 1 && error instanceof OliviaDbError && error.status === 413 && error.type.endsWith("txn-too-large")) {
+        const mid = s + Math.ceil((e - s) / 2);
+        todo.splice(i, 1, [s, mid], [mid, e]);
         continue;
       }
       out.push({ start: s, end: e, sent: true, error });

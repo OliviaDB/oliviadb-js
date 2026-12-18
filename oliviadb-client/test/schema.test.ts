@@ -23,9 +23,27 @@ if (skip && REQUIRE) throw new Error("OLIVIADB_CLI and OLIVIADB_SERVER_BIN are r
 
 const tmp = mkdtempSync(join(tmpdir(), "olv-test-"));
 const procs: ChildProcess[] = [];
-after(() => {
-  for (const p of procs) p.kill("SIGTERM");
-  rmSync(tmp, { recursive: true, force: true });
+after(async () => {
+  // Wait for the servers to exit before removing their directory: a server still flushing
+  // on SIGTERM writes files while rmSync walks the tree (ENOTEMPTY under load).
+  await Promise.all(
+    procs.map(
+      (p) =>
+        new Promise<void>((done) => {
+          if (p.exitCode !== null || p.signalCode !== null) return done();
+          const t = setTimeout(() => {
+            p.kill("SIGKILL");
+            done();
+          }, 10_000);
+          p.once("exit", () => {
+            clearTimeout(t);
+            done();
+          });
+          p.kill("SIGTERM");
+        }),
+    ),
+  );
+  rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
 });
 
 function bank(version = 1): Schema {
@@ -81,6 +99,20 @@ const write = (name: string, text: string): string => {
 
 test("the builder emits the reference text", () => {
   assert.equal(bank().olv(), readFileSync(new URL("./fixtures/bank.olv", import.meta.url), "utf8"));
+});
+
+test("an optional field is written with the keyword after its type", () => {
+  const s = schema("x", 1, {
+    aggregates: [
+      aggregate("A", {
+        key: [k("id", t.string(4))],
+        fields: { nick: f(1, t.string(20), { optional: true, pii: true }), name: f(2, t.text, { optional: false }) },
+      }),
+    ],
+  });
+  // docs/schema-language.md "Optional fields": `2 phone: string(20) optional`; the keyword follows the type.
+  assert.match(s.olv(), /^ {2}1 nick: string\(20\) optional pii$/m);
+  assert.match(s.olv(), /^ {2}2 name: text$/m);
 });
 
 test("an index on a type outside the schema is refused", () => {

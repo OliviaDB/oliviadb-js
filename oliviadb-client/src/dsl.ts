@@ -147,22 +147,24 @@ function daysInMonth(y: number, m: number): number {
   return [4, 6, 9, 11].includes(m) ? 30 : 31;
 }
 
-/** A calendar date (`date`): days since 1970-01-01. */
+const MAKE = Symbol("PlainDate");
+
+/** A calendar date (`date`): days since 1970-01-01. Made with `PlainDate.of`, `parse` or
+ *  `fromEpochDays`; the constructor is private (it took raw days, so `new PlainDate(2026)` was
+ *  1975-07-20; OliviaDB/oliviadb#341). */
 export class PlainDate {
   readonly days: number;
-  /**
-   * @deprecated The argument is a raw count of days since 1970-01-01, so `new PlainDate(2026)` is
-   * 1975-07-20, not a year. Use `PlainDate.of(year, month, day)` or `PlainDate.parse("2026-12-16")`,
-   * which check the date; `PlainDate.fromEpochDays(n)` is the explicit form of this constructor
-   * (OliviaDB/oliviadb#341).
-   */
-  constructor(days: number) {
+  private constructor(days: number, make: symbol) {
+    if (make !== MAKE)
+      throw new TypeError(
+        "PlainDate has no public constructor: use PlainDate.of(y, m, d), PlainDate.parse(text) or PlainDate.fromEpochDays(n)",
+      );
     if (!Number.isSafeInteger(days)) throw new RangeError(`PlainDate: ${days} is not a whole number of days`);
     this.days = days;
   }
   /** A date from a count of days since 1970-01-01 (what `days` holds). Prefer `of` and `parse`. */
   static fromEpochDays(days: number): PlainDate {
-    return new PlainDate(days);
+    return new PlainDate(days, MAKE);
   }
   /** A checked date: an impossible one (`2026-02-31`, month 13) throws `RangeError`; it is never
    *  rolled over to another date (OliviaDB/oliviadb#341). Years 0 to 9999. */
@@ -206,10 +208,11 @@ export class Instant {
   /**
    * `YYYY-MM-DDTHH:MM:SS[.f{1,6}]Z`, the form the network API shows (it writes six digits), or an
    * RFC 3339 offset in place of `Z` (`2026-12-16T10:00:00+02:00`): the instant is normalised to
-   * UTC (OliviaDB/oliviadb#341). Offsets run from `-23:59` to `+23:59`.
+   * UTC (OliviaDB/oliviadb#341). Offsets run from `-23:59` to `+23:59`. `t` and `z` in lower case are
+   * accepted as RFC 3339 section 5.6 allows; `toString` always writes the upper-case form.
    */
   static parse(s: string): Instant {
-    const m = /^(\d{4}-\d{2}-\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:Z|([+-])(\d{2}):(\d{2}))$/.exec(s);
+    const m = /^(\d{4}-\d{2}-\d{2})[Tt](\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,6}))?(?:[Zz]|([+-])(\d{2}):(\d{2}))$/.exec(s);
     if (!m || +m[2] > 23 || +m[3] > 59 || +m[4] > 59 || +(m[7] ?? 0) > 23 || +(m[8] ?? 0) > 59)
       throw new DecodeError(`timestamp ${JSON.stringify(s)}`);
     const day = BigInt(PlainDate.parse(m[1]).days);
@@ -244,14 +247,56 @@ export class Instant {
 
 /** A reference field (`ref T`): the target's levels below where the reference starts, as the
  *  network API shows them (`""`: none). */
-export class Ref<T> {
+// `K` defaults to `any` so a `new Ref<Merchant>("M1")` (a where value, a model a program builds)
+// fits a field typed `Ref<Merchant, MerchantKey>`; `key()` of such a reference throws.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export class Ref<T, K = any> {
   readonly text: string;
   declare readonly target?: T;
-  constructor(text: string) {
+  private readonly keyOf?: (r: never) => K;
+  constructor(text: string, keyOf?: (r: Ref<T, K>) => K) {
     this.text = text;
+    this.keyOf = keyOf;
   }
+  /** The reference to the node a typed path names: the key part of each of its levels, as the
+   *  server writes them (`Customer.key(id)` gives the key of that customer). Percent-encoding
+   *  is the path's, so a key with `,` or `/` in it needs no encoding by the caller and the
+   *  reference equals the one read back (OliviaDB/oliviadb#344). Its `key()` is that path. */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  static to<P extends NodePath<any>>(target: P): Ref<P extends NodePath<infer M> ? M : never, P> {
+    const levels = target.path.text.split("/");
+    return new Ref<P extends NodePath<infer M> ? M : never, P>(
+      levels.filter((_, i) => i % 2 === 1).join("/"),
+      () => target,
+    );
+  }
+  /** The typed key of the target (`MerchantKey`, the typed path `Merchant.key("M1")`): what
+   *  `db.get` takes, where the generated code has one (a type with no parent and no twins; the
+   *  field is then a `Ref<Merchant, MerchantKey>`). Elsewhere, and for a reference built from
+   *  bare text, it throws: use `keyParts` (OliviaDB/oliviadb#344). */
+  key(): K {
+    if (this.keyOf === undefined) {
+      throw new Error(
+        `Ref(${JSON.stringify(this.text)}): no typed key (the target has a parent or twins, or the reference was built from text); use keyParts`,
+      );
+    }
+    return (this.keyOf as (r: Ref<T, K>) => K)(this);
+  }
+  /** The key parts of the target in order across the levels, decoded (the text holds them percent-encoded, a level's parts joined by `,`):
+   *  `Ref.to(Customer.key("S 1")).keyParts` is `["S 1"]`, to compare with the target's own key without
+   *  decoding by hand. An empty reference has none (OliviaDB/oliviadb#344). */
+  get keyParts(): string[] {
+    return this.text === "" ? [] : this.text.split(/[/,]/).map(decodeURIComponent);
+  }
+  /** @deprecated No reference is `null` (or absent) on an optional field and a required reference
+   *  is never `""` (the server refuses it); an empty text is still read and still reports true.
+   *  Test the field for `null` instead. */
   isNone(): boolean {
     return this.text === "";
+  }
+  /** Whether both name the same node. */
+  equals(other: Ref<T, unknown>): boolean {
+    return this.text === other.text;
   }
   toJSON(): string {
     return this.text;
@@ -369,8 +414,8 @@ export const V = {
         ? Uint8Array.from(v.match(/../g) ?? [], (h) => parseInt(h, 16))
         : undefined,
   } as Conv<Uint8Array>,
-  ref<T>(): Conv<Ref<T>> {
-    return { from: (v) => (typeof v === "string" ? new Ref<T>(v) : undefined) };
+  ref<T, K = unknown>(keyOf?: (r: Ref<T, K>) => K): Conv<Ref<T, K>> {
+    return { from: (v) => (typeof v === "string" ? new Ref<T, K>(v, keyOf) : undefined) };
   },
   oneOf<T extends string>(members: readonly T[]): Conv<T> {
     return {
@@ -942,6 +987,15 @@ export interface Change<C> {
   erased: boolean;
 }
 
+/** A change stream opened by `Db.watchStarted`: where the server fixed its start, and its changes. */
+export interface WatchStarted<C> {
+  /** The position the stream starts after; null when the server did not say (older than 0.6). */
+  readonly start: string | null;
+  readonly startConfirmed: boolean;
+  readonly changes: AsyncGenerator<Change<C>>;
+  close(): Promise<void>;
+}
+
 /** A batch of the change stream and the position after it. */
 export interface Changes<C> {
   changes: Change<C>[];
@@ -1002,6 +1056,17 @@ export interface NativeConn {
     from: string,
     o?: { signal?: AbortSignal; highWaterMark?: number },
   ): AsyncGenerator<{ toJson(): Json }>;
+  /** As `changes`, opened now: resolves when the server has fixed the stream's start. */
+  changesStarted?(
+    paths: string[],
+    from: string,
+    o?: { signal?: AbortSignal; highWaterMark?: number },
+  ): Promise<{
+    start: string | null;
+    startConfirmed: boolean;
+    [Symbol.asyncIterator](): AsyncIterator<{ toJson(): Json }>;
+    return(): Promise<unknown>;
+  }>;
   /** The fields of a writer layout a descriptor of the connection described. */
   layoutFields?(id: string): LayoutFields | undefined;
   txn(body: Json, o?: RequestOptions): Promise<[number, Json]>;
@@ -1040,13 +1105,27 @@ function checked([st, v]: [number, Json]): Json {
 
 type Hit = { path: string; record: string; root: Json | undefined };
 
+/** What the typed layer needs of an HTTP-shaped transport: `OliviaDbClient` over the network, or
+ *  an in-process client such as `EmbeddedClient` of `@olivia-db/embedded`. A refusal rejects with
+ *  an `OliviaDbError`. */
+export interface HttpTransport {
+  request<T = Json>(method: string, path: string, body?: object, o?: RequestOptions): Promise<T>;
+  requestRead<T = Json>(path: string, body: object, o?: RequestOptions): Promise<T>;
+  /** The event stream; a transport without one (in process) leaves it out and `watch` refuses. */
+  changeStream?: OliviaDbClient["changeStream"];
+}
+
+function isTransport(c: OliviaDbClient | NativeConn | HttpTransport): c is HttpTransport {
+  return c instanceof OliviaDbClient || (typeof (c as HttpTransport).request === "function" && !("get" in c));
+}
+
 class Conn {
-  private readonly http?: OliviaDbClient;
+  private readonly http?: HttpTransport;
   private readonly native?: NativeConn;
   private readonly o?: RequestOptions;
-  constructor(c: OliviaDbClient | NativeConn, o?: RequestOptions) {
+  constructor(c: OliviaDbClient | NativeConn | HttpTransport, o?: RequestOptions) {
     this.o = o;
-    if (c instanceof OliviaDbClient) this.http = c;
+    if (isTransport(c)) this.http = c;
     else this.native = c;
   }
 
@@ -1086,7 +1165,9 @@ class Conn {
 
   async changes(paths: string[], from: string, limit?: number): Promise<Json> {
     if (!this.http)
-      throw new Error("a batch of the change stream is an HTTP request; over the native protocol use watchStream");
+      throw new Error(
+        "a batch of the change stream is an HTTP request; over the native protocol use changes() or watchStream()",
+      );
     const q = [...paths.map((p) => `path=${enc(p)}`), `from=${enc(from)}`];
     if (limit !== undefined) q.push(`limit=${limit}`);
     return this.http.request("GET", `/v1/changes?${q.join("&")}`, undefined, this.o);
@@ -1100,6 +1181,33 @@ class Conn {
 
   get isNative(): boolean {
     return this.native !== undefined;
+  }
+
+  /** The change stream opened now, with the start the server fixed (null: it did not say). */
+  async streamStarted(
+    paths: string[],
+    from: string,
+    o: { signal?: AbortSignal; highWaterMark?: number; startedWaitMs?: number },
+  ): Promise<{ start: string | null; records: AsyncGenerator<Json>; close: () => Promise<void> }> {
+    if (this.native) {
+      if (!this.native.changesStarted)
+        throw new Error("this native connection cannot say where a change stream starts (no changesStarted)");
+      const st = await this.native.changesStarted(paths, from, o);
+      const records = (async function* () {
+        try {
+          for await (const c of st) yield c.toJson();
+        } finally {
+          await st.return();
+        }
+      })();
+      return { start: st.start, records, close: async () => void (await st.return()) };
+    }
+    if (!this.http!.changeStream) throw new Error("the change stream is not available over this transport (embedded)");
+    const st = await this.http!.changeStream(paths, from, { signal: o.signal, startedWaitMs: o.startedWaitMs });
+    const records = (async function* () {
+      for await (const e of st.events) if (e.event === "change") yield e.data;
+    })();
+    return { start: st.start, records, close: st.close };
   }
 
   /** The JSON answer of a `count=true` read of a listing, or (`lookup`) of an index. */
@@ -1298,6 +1406,14 @@ export interface ListOptions<W = never> {
   /** Start after this key (its first parts: a value or an array of values) or a page's `next`
    *  given as `{ next }`. */
   after?: unknown;
+  /** A page's `next` as the server gave it (an opaque token): the same as `after: { next }`, and a
+   *  string needs no wrapper. Not together with `after`. */
+  cursor?: string;
+  /** Start at this key (its first parts), included (native-protocol.md 4.6, `from`; the server
+   *  offers `list.from`). */
+  from?: unknown;
+  /** `"desc"` lists in reverse key order (`order=desc`, 4.6; `list.desc`): the last nodes first. */
+  order?: "asc" | "desc";
   to?: unknown;
   prefix?: unknown;
   limit?: number;
@@ -1325,6 +1441,18 @@ export function cutsOf(v: Json): Cut[] {
 /** One path of a `getMany`: the node, or the error of that path's own read. */
 export type BatchItem<M> =
   { path: string; node: M; error?: undefined } | { path: string; node?: undefined; error: OliviaDbError };
+
+/** The model of a path (`CanGet<Customer>` gives `Customer`). */
+export type ModelOfPath<P> = P extends { readonly type: ModelType<infer M> } ? M : never;
+
+/** The answer of `Db.getMany` for a tuple of paths of different types: `items[i]` is typed by
+ *  the i-th path (OliviaDB/oliviadb#361, ts 18). */
+export interface TupleBatch<P extends readonly unknown[]> {
+  items: { [K in keyof P]: BatchItem<ModelOfPath<P[K]>> };
+  version: bigint;
+  /** The nodes that were read, in order; the paths that failed are left out. */
+  found(): ModelOfPath<P[number]>[];
+}
 
 /** The answer of `Db.getMany`: one item per path asked, in that order, all read at `version`. */
 export interface Batch<M> {
@@ -1411,6 +1539,15 @@ function listParams(o: ListOptions<unknown>): Record<string, string> {
     !(typeof o.after === "object" && o.after !== null && "next" in o.after && o.after.next === "")
   )
     p.after = cursor(o.after);
+  if (o.cursor !== undefined) {
+    if (p.after !== undefined) throw new RequestRefusedError("list: give `cursor` or `after`, not both");
+    if (o.cursor !== "") p.after = o.cursor;
+  }
+  if (o.from !== undefined) p.from = cursor(o.from);
+  if (o.order !== undefined) {
+    if (o.order !== "asc" && o.order !== "desc") throw new RequestRefusedError(`list: order ${String(o.order)}`);
+    p.order = o.order;
+  }
   if (o.to !== undefined) p.to = cursor(o.to);
   if (o.prefix !== undefined) p.prefix = cursor(o.prefix);
   if (o.limit !== undefined) p.limit = String(o.limit);
@@ -1578,8 +1715,12 @@ export const TXN_RETRIES = 3;
  *  is sent when the callback returns: use it only inside the callback. */
 export class Db {
   private readonly conn: Conn;
-  private readonly client: OliviaDbClient | NativeConn;
-  constructor(client: OliviaDbClient | NativeConn, o?: RequestOptions, layouts?: Map<string, LayoutFields | null>) {
+  private readonly client: OliviaDbClient | NativeConn | HttpTransport;
+  constructor(
+    client: OliviaDbClient | NativeConn | HttpTransport,
+    o?: RequestOptions,
+    layouts?: Map<string, LayoutFields | null>,
+  ) {
     this.client = client;
     this.conn = new Conn(client, o);
     if (layouts) this.layouts = layouts;
@@ -1631,6 +1772,9 @@ export class Db {
   /** Several nodes in one request and one snapshot (`POST /v1/aggregates:batchGet`): one item
    *  per path in the order given, so a node the profile does not grant or that is not there fails
    *  alone (`item.error`). At most 100 paths (10 with `tree`). */
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- paths of different models
+  getMany<const P extends readonly CanGet<any>[]>(paths: P, o?: GetOptions): Promise<TupleBatch<P>>;
+  getMany<M>(paths: CanGet<M>[], o?: GetOptions): Promise<Batch<M>>;
   async getMany<M>(paths: CanGet<M>[], o: GetOptions = {}): Promise<Batch<M>> {
     const none = (): Batch<M> => ({ items: [], version: 0n, found: () => [] });
     if (paths.length === 0) return none();
@@ -1750,7 +1894,7 @@ export class Db {
     const asked = new Map<string, CanGet<T>>();
     for (const m of page.nodes) {
       const r = field(m);
-      if (r && !r.isNone() && !asked.has(r.text)) asked.set(r.text, of(r));
+      if (r && r.text !== "" && !asked.has(r.text)) asked.set(r.text, of(r));
     }
     const targets = new Map<string, T>();
     const failed = new Map<string, OliviaDbError>();
@@ -1994,8 +2138,9 @@ export class Db {
    *  holds several roots is refused (403, nothing applied) and is then sent again as one transaction
    *  for each run of nodes of the same root (so give the nodes grouped by root, a root with its
    *  children, to fill the transactions; the later chunks are cut that way at once). A chunk must fit the profile's
-   *  bound on a transaction (`txn scope ... max N records`): a larger one is refused (413) and its
-   *  nodes fail, so set `chunk` to the bound. Gives the outcome of
+   *  bound on a transaction (`txn scope ... max N records`): a larger one is refused (413
+   *  `txn-too-large`, nothing applied) and is sent again in halves, down to one node (one that is too
+   *  large alone fails); `chunk` set to the bound avoids the refusals. Gives the outcome of
    *  every node, in the order given. By default the chunks go one after another and the first failed
    *  chunk stops the rest (`sent: false` for the nodes not sent); with `concurrency` > 1 up to that
    *  many chunks are in flight, every chunk is attempted, and the nodes are inserted in no fixed
@@ -2092,17 +2237,51 @@ export class Db {
     return { changes, position: textOf(v.position) };
   }
 
-  /** The changes as they come, over the native protocol's change stream, until the iteration
-   *  stops (the stream is then cancelled). Over HTTP, read batches with `watch`. A path that cannot
+  /** The changes as they come, until the iteration stops (the stream is then cancelled): over the
+   *  native protocol the change stream, over HTTP batches of `watch` polled every `pollMs` (default
+   *  1000). A path that cannot
    *  match is refused here, when `watchStream` is called, not at the first `next()`
    *  (OliviaDB/oliviadb#311). */
   watchStream<C>(
     paths: CanWatch<C> | CanWatch<C>[],
-    o: { from?: string; signal?: AbortSignal; highWaterMark?: number } = {},
+    o: { from?: string; signal?: AbortSignal; highWaterMark?: number; pollMs?: number } = {},
   ): AsyncGenerator<Change<C>> {
     const ws = Array.isArray(paths) ? paths : [paths];
     refuseLiteralStar(ws);
-    return this.streamOf(ws, o);
+    // Over HTTP there is no stream: the same changes come as batches of `watch`, polled every
+    // `pollMs` (OliviaDB/oliviadb#354: the method no longer depends on the transport).
+    return this.conn.isNative ? this.streamOf(ws, o) : this.changesOf(ws, o);
+  }
+
+  /**
+   * The change stream under the paths, opened now, on either protocol: it resolves when the server
+   * has fixed the stream's start, so a write made after it resolves is on the stream
+   * (OliviaDB/oliviadb#379). `start` is that position (usable as `from` of a later stream);
+   * `startConfirmed` is false, and `start` null, against a server older than 0.6 that does not say
+   * (a write made right after may then fall before the start). Iterate `changes`; `close()` or
+   * leaving the loop stops the stream. HTTP waits `startedWaitMs` (default 3000) for a server that
+   * sends no acknowledgement.
+   */
+  async watchStarted<C>(
+    paths: CanWatch<C> | CanWatch<C>[],
+    o: { from?: string; signal?: AbortSignal; highWaterMark?: number; startedWaitMs?: number } = {},
+  ): Promise<WatchStarted<C>> {
+    const ws = Array.isArray(paths) ? paths : [paths];
+    refuseLiteralStar(ws);
+    const types = Object.assign({}, ...ws.map((w) => w.watchTypes())) as Record<
+      string,
+      readonly [string, ModelType<unknown>]
+    >;
+    const st = await this.conn.streamStarted(
+      ws.map((w) => w.path.text),
+      o.from ?? "now",
+      o,
+    );
+    const decoded = this.decoded.bind(this);
+    const changes = (async function* () {
+      for await (const c of st.records) yield await decoded((l) => changeOf<C>(c, types, l));
+    })();
+    return { start: st.start, startConfirmed: st.start !== null, changes, close: st.close };
   }
 
   private async *streamOf<C>(
@@ -2225,10 +2404,15 @@ export class Db {
    * run, from 1): it must not do anything that cannot be repeated (send mail, write a file, count a
    * metric); do those after `txn` returns. `t.get` is a plain read of the newest version, not
    * part of the transaction: only `unchangedSince` or `updateChecked` make the commit depend on
-   * what `f` read.
+   * what `f` read. When `f` builds the same operations as the run that was refused (the version it
+   * gave `unchangedSince` is the caller's, not one it read), the 412 is thrown at once: the same
+   * request cannot succeed (OliviaDB/oliviadb#262).
    */
   async txn(f: (t: Txn) => void | Promise<void>, o: { retries?: number } = {}): Promise<Written> {
     let last: unknown;
+    let refused: string | undefined;
+    const same = (ops: unknown): string =>
+      JSON.stringify(ops, (_k, v: unknown) => (typeof v === "bigint" ? `${v}n` : v));
     const retries = o.retries ?? TXN_RETRIES;
     if (!Number.isInteger(retries) || retries < 0) throw new RangeError("txn: retries must be a non-negative integer");
     for (let i = 0; i <= retries; i++) {
@@ -2242,12 +2426,18 @@ export class Db {
             "the transaction function returned while an operation was still running (a missing `await` on `t.updateChecked(...)`?): nothing was sent",
           );
         t.seal();
+        if (last !== undefined && same(t.ops) === refused) throw last as Error;
         return written(await this.conn.txn({ ops: t.ops }));
       } catch (e) {
         // A failed `check` names the field and fails again in the same way: only `unchanged` runs again.
-        if (!(e instanceof OliviaDbError && e.status === 412) || (e as { field?: unknown }).field !== undefined)
+        if (
+          e === last ||
+          !(e instanceof OliviaDbError && e.status === 412) ||
+          (e as { field?: unknown }).field !== undefined
+        )
           throw e;
         last = e;
+        refused = same(t.ops);
       } finally {
         t.seal();
       }
@@ -2259,7 +2449,12 @@ export class Db {
 /** An operation was added to a transaction that was sent already (or is being sent): it would
  *  never reach the server, so it is an error. */
 /** A comparison of a `check`: one of `eq`, `ne`, `gt`, `ge`, `lt`, `le`. */
-export type Cmp<T> = { eq?: T; ne?: T; gt?: T; ge?: T; lt?: T; le?: T };
+export type Cmp<T> = [NonNullable<T>] extends [Ref<unknown> | boolean]
+  ? AtLeastOne<{ eq?: T; ne?: T }>
+  : AtLeastOne<{ eq?: T; ne?: T; gt?: T; ge?: T; lt?: T; le?: T }>;
+/** `C` with at least one of its members present: an empty comparison is a 422 on the server
+ *  (OliviaDB/oliviadb#361), so it does not compile. */
+type AtLeastOne<C> = { [K in keyof C]-?: Required<Pick<C, K>> & Partial<Omit<C, K>> }[keyof C];
 const CHECK: unique symbol = Symbol("oliviadb.check");
 export { CHECK };
 

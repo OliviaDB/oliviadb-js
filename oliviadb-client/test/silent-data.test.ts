@@ -180,7 +180,7 @@ test("#341: impossible dates are refused, not rolled over", () => {
   assert.equal(PlainDate.parse("2026-12-31").toString(), "2026-12-31");
   assert.throws(() => PlainDate.of(2026, 2, 31), RangeError);
   assert.throws(() => PlainDate.of(2026, 13, 45), RangeError);
-  assert.throws(() => new PlainDate(1.5), RangeError);
+  assert.throws(() => PlainDate.fromEpochDays(1.5), RangeError);
 });
 
 test("#341: impossible timestamps and decimal scales are refused", () => {

@@ -5,7 +5,7 @@
 tools the model calls (`oliviaDbMemoryTools`: remember, recall), a language model middleware
 that recalls into the system prompt and remembers each exchange (`withOliviaDbMemory`), and
 chat persistence of UI messages (`saveChat`, `loadChat`, `deleteChat`). Tested with AI SDK
-7.0.185.
+7.0.188 and 7.1.10; `ai` is a peer dependency (`>=7.0.188 <8`), so install it beside the adapter and the application shares one copy.
 
 ## Install
 
@@ -34,6 +34,17 @@ console.log(r.text);
 
 Any AI SDK model works in place of `openai(...)` (the tests use the SDK's `MockLanguageModelV4`).
 
+## When remembering fails
+
+`withOliviaDbMemory` writes the exchange after the model has answered. A failed write does not fail the call: the
+model's answer is returned and the error goes to `onRememberError` (default `console.error`):
+
+```ts
+withOliviaDbMemory(model, { client, thread, onRememberError: (e) => metrics.count("memory_write_failed", e) });
+```
+
+A stream that finishes as `error` or `interrupted`, and a step without text (a tool call), are not remembered.
+
 ## Links
 
 * Documentation: <https://docs.olivia-db.com/>
@@ -42,3 +53,12 @@ Any AI SDK model works in place of `openai(...)` (the tests use the SDK's `MockL
 * Release notes of the server (they apply to the server this client talks to): <https://github.com/OliviaDB/oliviadb/releases>
 
 Licence: Apache-2.0.
+
+## Chats over 256 K characters
+
+`saveChat` keeps a longer chat in pieces and names them in one document (the head), written last. A save
+that fails after some pieces deletes the pieces it wrote. Saves at the same time leave the pieces of the one
+that lost named by nothing: every save ends by deleting the pieces of the chat that the head does not name
+and that are older than `sweepGraceMs` (default 60 s, `CHAT_SWEEP_GRACE_MS`; a generation starts with the
+time it was made), so they are gone after the next save, and the pieces of a save that is still running are
+not taken from it. `deleteChat` removes the chat and all its pieces.

@@ -23,6 +23,7 @@ import {
   OliviaDbError,
   OutcomeUnknownError,
   PreconditionFailedError,
+  type RememberArgs,
   UnavailableError,
 } from "../src/index.ts";
 import { NativeClient, ReconnectingNativeClient } from "../src/native.ts";
@@ -117,6 +118,31 @@ test("refusals are errors of a kind, with the problem's members", async () => {
   n.close();
 });
 
+test("a refusal says which operation it came from and why (op_index, reason: spec native-protocol.md 4.11)", async () => {
+  const n = await node((_, _q, res) =>
+    json(res, 409, {
+      ...problem(409, "conflict", { index: "by_name", existing: "Shelf/s1" }),
+      op_index: 2,
+      reason: "unique-index",
+    }),
+  );
+  const e = (await client(n.url)
+    .request("POST", "/v1/txn", {})
+    .catch((x: unknown) => x)) as OliviaDbError;
+  assert.ok(e instanceof ConflictError);
+  assert.equal(e.opIndex, 2);
+  assert.equal(e.reason, "unique-index");
+  n.close();
+  // Members of another type, a negative place and an absent member are not read.
+  const m = await node((_, _q, res) => json(res, 409, { ...problem(409, "conflict", {}), op_index: -1, reason: 7 }));
+  const f = (await client(m.url)
+    .request("POST", "/v1/txn", {})
+    .catch((x: unknown) => x)) as OliviaDbError;
+  assert.equal(f.opIndex, undefined);
+  assert.equal(f.reason, undefined);
+  m.close();
+});
+
 test("a write that was sent and got no answer is outcome unknown and never goes to the next node", async () => {
   const a = await node(reset);
   const b = await node((_, _q, res) => json(res, 200, { results: [], version: 1 }));
@@ -156,7 +182,8 @@ test("remember with a step id is sent again, without one it is not", async () =>
   const lost = await node(reset);
   const other = await node((_, _q, res) => json(res, 200, { wts: "1" }));
   const e = await client([lost.url, other.url])
-    .remember({ thread: "t", text: "x" })
+    // A JavaScript caller can still leave step_id out: the client sends no idempotency key then.
+    .remember({ thread: "t", text: "x" } as unknown as RememberArgs)
     .catch((x: unknown) => x);
   assert.ok(e instanceof OutcomeUnknownError, String(e));
   assert.equal(other.seen(), 0);

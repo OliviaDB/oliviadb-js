@@ -146,8 +146,11 @@ test("PlainDate has checked factories; the epoch-days constructor stays working 
   assert.equal(PlainDate.parse("2026-12-16").toString(), "2026-12-16");
   assert.throws(() => PlainDate.of(2026, 2, 31), RangeError);
   assert.equal(PlainDate.fromEpochDays(11017).toString(), "2000-03-01");
-  // The raw constructor still works (deprecated in its type, not removed).
-  assert.equal(new PlainDate(11017).toString(), "2000-03-01");
+  // The raw constructor is private, in its type and at run time (OliviaDB/oliviadb#341).
+  // @ts-expect-error the constructor is private
+  assert.throws(() => new PlainDate(2026), TypeError);
+  // @ts-expect-error the constructor is private
+  assert.throws(() => new PlainDate(11017), /no public constructor/);
 });
 
 test("code of a newer schema reads an optional field a v3 server lacks as undefined, not '' (#316)", () => {

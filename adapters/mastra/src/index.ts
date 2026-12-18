@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * Mastra memory storage on OliviaDB (the `MemoryStorage` domain of @mastra/core 1.86.0).
+ * Mastra memory storage on OliviaDB (the `MemoryStorage` domain of @mastra/core >=1.87.0 <2, a peer dependency).
  *
  * The thread, message and resource semantics are Mastra's own: this class extends Mastra's
  * `InMemoryMemory` domain and keeps its three tables (threads, messages, resources) in OliviaDB
@@ -17,7 +17,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { OliviaDbClient, OliviaDbError } from "@olivia-db/client";
 import { InMemoryDB, InMemoryMemory } from "@mastra/core/storage";
 
-const TABLES = ["threads", "messages", "resources"] as const;
+const TABLES = ["threads", "messages", "resources", "signals"] as const;
 type Table = (typeof TABLES)[number];
 type Row = Record<string, unknown>;
 /** How often an operation is tried when another process keeps changing its rows. */
@@ -46,6 +46,15 @@ const METHODS = [
   "updateResource",
   "mergeResourceWorkingMemory",
   "dangerouslyClearAll",
+  // Pending signals (the queue rows are messages; the run that owns a thread is `signals`).
+  "enqueuePendingSignal",
+  "claimPendingSignals",
+  "listPendingSignals",
+  "cancelPendingSignals",
+  "setSignalRun",
+  "getSignalRun",
+  "closeSignalRun",
+  "releaseQueuedRows",
 ];
 
 export class OliviaDbConflictError extends Error {}
@@ -112,14 +121,28 @@ export class OliviaDBMemoryStorage extends InMemoryMemory {
 
   /** The table of InMemoryMemory's database (its `db` field) that holds `t`'s rows. */
   private map(t: Table): Map<string, Row> {
-    return (this as unknown as { db: Record<Table, Map<string, Row>> }).db[t];
+    const db = (this as unknown as { db: Record<string, Map<string, unknown>> }).db;
+    // The run that owns a thread's signals is a map of thread id to run id in Mastra's tables;
+    // it is kept as one row `{ runId }` per thread.
+    if (t === "signals") return new Map([...db.signalRunIds].map(([k, v]) => [k, { runId: v }]));
+    return db[t] as Map<string, Row>;
+  }
+
+  private clear(t: Table): void {
+    if (t === "signals") (this as unknown as { db: { signalRunIds: Map<string, string> } }).db.signalRunIds.clear();
+    else this.map(t).clear();
+  }
+
+  private set(t: Table, key: string, v: Row): void {
+    if (t === "signals")
+      (this as unknown as { db: { signalRunIds: Map<string, string> } }).db.signalRunIds.set(key, String(v.runId));
+    else this.map(t).set(key, v);
   }
 
   private async load(): Promise<void> {
     this.seen.clear();
     for (const t of TABLES) {
-      const m = this.map(t);
-      m.clear();
+      this.clear(t);
       // Every row, in pages followed by the server's cursors.
       for await (const it of this.client.iterStateList([...this.root, t])) {
         const v: Row = { ...(it.value as Row) };
@@ -127,7 +150,7 @@ export class OliviaDBMemoryStorage extends InMemoryMemory {
           const d = v[f];
           if (typeof d === "string") v[f] = new Date(d);
         }
-        m.set(it.key, v);
+        this.set(t, it.key, v);
         this.seen.set(`${t}\u0000${it.key}`, { json: JSON.stringify(it.value), version: it.version });
       }
     }

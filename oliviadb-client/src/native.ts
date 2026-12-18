@@ -63,6 +63,7 @@ const OP = {
   CHANGE: 0x15,
   END: 0x16,
   UNDESCRIBE: 0x17,
+  STARTED: 0x18,
   CANCEL: 0x20,
   PING: 0x21,
 } as const;
@@ -995,6 +996,7 @@ function mutatingRoute(route: number, params: Record<string, string>): boolean {
     case 0x0d:
     case 0x0e:
     case 0x12:
+    case 0x15:
       return false;
     case 0x08:
       return params.method !== "GET";
@@ -1153,6 +1155,17 @@ function overflowBody(limit: number): Uint8Array {
 /** The default time a request waits for its answer, in milliseconds. */
 export const REQUEST_TIMEOUT_MS = 30_000;
 
+/** How long a request that the server answered 503 `busy` (no worker free; `retryable`, and the
+ *  request was not carried out, so a write is safe to send again) is sent again, with a growing
+ *  pause of 50 ms up to 1 s (spec `server-limits.md` section 8; as the Python and Java clients do,
+ *  OliviaDB/oliviadb#262). See {@link NativeClient.busyRetry}. */
+export const BUSY_RETRY_MS = 10_000;
+
+function isBusy(e: unknown): boolean {
+  if (!(e instanceof OliviaDbError) || e.status !== 503 || !e.retryable) return false;
+  return e.type === "busy" || e.type.endsWith("/busy");
+}
+
 /** The default time the connection and the handshake of a native connection may take, in
  *  milliseconds: a node that accepts and never answers rejects after this instead of hanging, and
  *  `ReconnectingNativeClient.tcp` goes on to the next node. */
@@ -1256,6 +1269,8 @@ export class NativeClient {
    *  a connection (the defaults are those of spec `native-protocol.md` section 3). */
   private maxFrame = 1 << 20;
   private maxStreams = 1024;
+  /** From READY: the server sends STARTED first on a change stream (it repeats `change_started=1`). */
+  private changeStarted = false;
   /** Requests waiting for a free slot among `maxStreams`. */
   private slotWaiters: Array<() => void> = [];
 
@@ -1267,6 +1282,30 @@ export class NativeClient {
   timeout(ms: number | null): this {
     this.timeoutMs = ms ?? 0;
     return this;
+  }
+
+  private busyMs = BUSY_RETRY_MS;
+
+  /** How long a request is sent again while the server answers 503 `busy` ({@link BUSY_RETRY_MS}, 10 s,
+   *  by default; 0: not at all, the error is thrown at once). The server did not run such a request, so a
+   *  write is sent again as well. Returns the client. */
+  busyRetry(ms: number): this {
+    this.busyMs = Math.max(0, ms);
+    return this;
+  }
+
+  private async retryBusy<T>(f: () => Promise<T>): Promise<T> {
+    const deadline = performance.now() + this.busyMs;
+    let pause = 50;
+    for (;;) {
+      try {
+        return await f();
+      } catch (e) {
+        if (!isBusy(e) || performance.now() + pause > deadline) throw e;
+      }
+      await new Promise<void>((res) => setTimeout(res, pause));
+      pause = Math.min(pause * 2, 1000);
+    }
   }
 
   /** The next frame of a request's stream, within the timeout. */
@@ -1468,9 +1507,12 @@ export class NativeClient {
     const c = new NativeClient(sock);
     // HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
     const hello: number[] = [0, 1, 0, 1];
-    putVarint(hello, 1);
+    putVarint(hello, 2);
     putLp(hello, enc.encode("client"));
-    putLp(hello, enc.encode("oliviadb-js 0.5.5"));
+    putLp(hello, enc.encode("oliviadb-js 0.6.0"));
+    // STARTED, the acknowledgement of a change stream with its start position (OliviaDB/oliviadb#379).
+    putLp(hello, enc.encode("change_started"));
+    putLp(hello, enc.encode("1"));
     const auth: number[] = [];
     putLp(auth, enc.encode(scheme));
     putLp(auth, enc.encode(credential));
@@ -1499,6 +1541,7 @@ export class NativeClient {
         for (let i = r.varint(); i > 0; i--) {
           const k = text(r.lp());
           const v = text(r.lp());
+          if (k === "change_started") c.changeStarted = v === "1";
           if (k === "max_streams" && /^[0-9]{1,9}$/.test(v) && Number(v) > 0) c.maxStreams = Number(v);
         }
       }
@@ -1648,13 +1691,14 @@ export class NativeClient {
     status: (v: T) => number,
   ): Promise<T> {
     const { traceparent, onRequest } = this.tracing;
-    if (traceparent === undefined && !reported(onRequest)) return f(params);
+    const attempt = (p: Record<string, string>): Promise<T> => this.retryBusy(() => f(p));
+    if (traceparent === undefined && !reported(onRequest)) return attempt(params);
     const tp = traceparentOf(traceparent);
     const t0 = performance.now();
     let st = 0;
     let error: OliviaDbError | undefined;
     try {
-      const v = await f(tp ? { ...params, traceparent: tp } : params);
+      const v = await attempt(tp ? { ...params, traceparent: tp } : params);
       st = status(v);
       return v;
     } catch (e) {
@@ -1858,6 +1902,17 @@ export class NativeClient {
     return this.json(0x05, path, { method }, body, o);
   }
 
+  /** `GET /v1/find/{type}`: ask a node type (its path, `Customer/Card`) by the value of the
+   *  fields `by`; the server chooses the index (no synchronous index of the type that starts with
+   *  those fields: 422 `no-index`, never a scan). The status and the JSON of a lookup, whose
+   *  `index` names the index used; `params` are those of {@link lookup} (`limit`, `after`, `from`,
+   *  `to`, `prefix`, `count`). */
+  find(type: string, by: string[], key: string[], params: Record<string, string> = {}): Promise<[number, Json]> {
+    if (by.length === 0 || by.length !== key.length)
+      throw new RangeError("find: one value in key for each field in by");
+    return this.json(0x15, type, { ...params, by: by.join(","), key: key.map(encodeURIComponent).join(",") });
+  }
+
   /** The numbered fields of a registered writer layout (read scope). */
   layoutGet(id: string): Promise<[number, Json]> {
     return this.json(0x0a, id, {});
@@ -1897,36 +1952,62 @@ export class NativeClient {
    *  cancelled). At most `highWaterMark` frames (default {@link CHANGE_BUFFER}) are kept for a
    *  reader that is not waiting; when it falls further behind, the iteration yields the frames
    *  kept, then throws `OliviaDbError` 503 `change buffer full` and the stream is cancelled on the
-   *  server: open it again from the position of the last change read. */
+   *  server: open it again from the position of the last change read. The request is sent at the
+   *  first `next()`; {@link NativeClient.changesStarted} sends it at once and waits for the
+   *  server's acknowledgement. */
   async *changes(
     paths: string[],
     from: string,
     o: { signal?: AbortSignal; highWaterMark?: number } = {},
   ): AsyncGenerator<Change> {
+    const st = await this.changesStarted(paths, from, o);
+    try {
+      yield* st;
+    } finally {
+      await st.return();
+    }
+  }
+
+  /** As {@link NativeClient.changes}, opened now: it returns when the server has fixed the
+   *  stream's start (`STARTED`, spec native-protocol.md 4, "Starting a change stream"), so a write
+   *  made after this resolves is on the stream. `start` is the position the stream starts after;
+   *  `null` (and `startConfirmed` false) when the server does not acknowledge (older than 0.6):
+   *  the start was then fixed when it first read the log, and a write made right after may fall
+   *  before it. Stop with `return()`, the signal, or by leaving a `for await`. */
+  async changesStarted(
+    paths: string[],
+    from: string,
+    o: { signal?: AbortSignal; highWaterMark?: number } = {},
+  ): Promise<ChangeStream> {
     const [s, q] = await this.send(0x06, "", { path: paths.join(" "), from }, new Uint8Array());
     q.limit = Math.max(1, Math.floor(o.highWaterMark ?? CHANGE_BUFFER));
     this.watching.set(s, q);
-    // An abort ends the iteration (the stream is cancelled on the server by the `finally`).
-    const stop = () => q.push({ op: OP.END, flags: 0, body: new Uint8Array(), descs: this.descs });
-    if (o.signal?.aborted) stop();
-    else o.signal?.addEventListener("abort", stop, { once: true });
-    try {
-      for (;;) {
-        const r = await q.take();
-        if ("closed" in r) throw lost(r, false);
-        if (r.op === OP.CHANGE) yield new Change(r.body, r.descs);
-        else if (r.op === OP.END) return;
-        else if (r.op === OP.ERROR) throw problem(r.body);
-        else throw new NativeProtocolError(`opcode 0x${r.op.toString(16)} in a change stream`);
+    const st = new ChangeStream(this, s, q, o.signal);
+    if (this.changeStarted) {
+      const r = await q.take();
+      if ("closed" in r) {
+        this.endChange(s);
+        throw lost(r, false);
       }
-    } finally {
-      o.signal?.removeEventListener("abort", stop);
+      if (r.op === OP.STARTED) st.start = text(new Rd(r.body).lp());
+      else {
+        this.endChange(s, r.op !== OP.END && r.op !== OP.ERROR);
+        if (r.op === OP.ERROR) throw problem(r.body);
+        throw new NativeProtocolError(`opcode 0x${r.op.toString(16)} before STARTED`);
+      }
+    }
+    return st;
+  }
+
+  /** @internal Ends a change stream: cancels it on the server unless it ended itself. */
+  endChange(s: number, cancel = false): void {
+    if (cancel && this.closedWhy === undefined) {
       const c = new Uint8Array(4);
       new DataView(c.buffer).setUint32(0, s);
-      if (this.closedWhy === undefined) this.sock.write(frame(OP.CANCEL, 0, c));
-      this.watching.delete(s);
-      this.endStream(s);
+      this.sock.write(frame(OP.CANCEL, 0, c));
     }
+    this.watching.delete(s);
+    this.endStream(s);
   }
 
   /** The fields of a writer layout a descriptor of this connection described: [number, name,
@@ -1986,6 +2067,64 @@ export class NativeClient {
     }
     this.onClose("closed by the client");
     this.sock.destroy();
+  }
+}
+
+/** A change stream opened by {@link NativeClient.changesStarted}: an async iterator of records. */
+export class ChangeStream implements AsyncIterableIterator<Change> {
+  /** The position the stream starts after, as the server fixed it; null when it did not say. */
+  start: string | null = null;
+  #done = false;
+  #stop: () => void;
+  private readonly c: NativeClient;
+  private readonly s: number;
+  private readonly q: Queue<Received>;
+  private readonly signal: AbortSignal | undefined;
+  constructor(c: NativeClient, s: number, q: Queue<Received>, signal?: AbortSignal) {
+    this.c = c;
+    this.s = s;
+    this.q = q;
+    this.signal = signal;
+    // An abort ends the iteration (the stream is cancelled on the server).
+    this.#stop = () => q.push({ op: OP.END, flags: 0, body: new Uint8Array(), descs: new Map() });
+    if (signal?.aborted) this.#stop();
+    else signal?.addEventListener("abort", this.#stop, { once: true });
+  }
+  /** Whether the server acknowledged the start (`start` is not null). */
+  get startConfirmed(): boolean {
+    return this.start !== null;
+  }
+  [Symbol.asyncIterator](): this {
+    return this;
+  }
+  async next(): Promise<IteratorResult<Change>> {
+    while (!this.#done) {
+      const r = await this.q.take();
+      if ("closed" in r) {
+        this.#end(false);
+        throw lost(r, false);
+      }
+      if (r.op === OP.CHANGE) return { done: false, value: new Change(r.body, r.descs) };
+      if (r.op === OP.STARTED) continue;
+      if (r.op === OP.END) {
+        this.#end(true);
+        break;
+      }
+      this.#end(r.op !== OP.ERROR);
+      if (r.op === OP.ERROR) throw problem(r.body);
+      throw new NativeProtocolError(`opcode 0x${r.op.toString(16)} in a change stream`);
+    }
+    return { done: true, value: undefined };
+  }
+  return(): Promise<IteratorResult<Change>> {
+    this.#end(true);
+    return Promise.resolve({ done: true, value: undefined });
+  }
+  #end(cancel: boolean): void {
+    if (this.#done) return;
+    this.#done = true;
+    this.signal?.removeEventListener("abort", this.#stop);
+    this.c.endChange(this.s, cancel);
   }
 }
 
@@ -2243,6 +2382,9 @@ export class ReconnectingNativeClient {
   }
   lookup(index: string, params: Record<string, string> = {}, o?: RequestOptions): Promise<Rows> {
     return this.call((c) => c.lookup(index, params, o));
+  }
+  find(type: string, by: string[], key: string[], params: Record<string, string> = {}): Promise<[number, Json]> {
+    return this.call((c) => c.find(type, by, key, params));
   }
   search(aggregate: string, body: Json, o?: RequestOptions): Promise<Rows> {
     return this.call((c) => c.search(aggregate, body, o));

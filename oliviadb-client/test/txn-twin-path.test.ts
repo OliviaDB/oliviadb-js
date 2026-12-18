@@ -68,7 +68,9 @@ test("retries are configuration and the attempt is exposed (#351)", async () => 
     db.txn(
       (t) => {
         seen.push(t.attempt);
-        t.unchangedSince({ type: shelf, path: Path.root("Shelf").key("a") }, 1n);
+        // a version read by the function changes with the attempt: a caller's own version would
+        // rebuild the refused request, which is not sent again (#262)
+        t.unchangedSince({ type: shelf, path: Path.root("Shelf").key("a") }, BigInt(t.attempt));
       },
       { retries: 1 },
     ),

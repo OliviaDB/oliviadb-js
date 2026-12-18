@@ -58,6 +58,7 @@ jobs:
           npm ci --no-audit --no-fund
           npm run build --workspaces
           . tools/test-server.sh
+          . tools/embedded-lib.sh
           npm test --workspaces
 
   typos:

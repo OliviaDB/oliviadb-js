@@ -172,3 +172,137 @@ test("memory middleware: an exchange made with streamText is remembered too", { 
     .join("\n");
   assert.match(system, /7781/);
 });
+
+test(
+  "rememberFact: a correction with the same text and a new value is recorded (OliviaDB/oliviadb#401)",
+  { skip },
+  async () => {
+    const tools = oliviaDbMemoryTools({ client: client(), thread: `t-${randomUUID()}` });
+    const ctx = { toolCallId: "c", messages: [], context: {} } as any;
+    const same = { text: "Zed works here.", entity: "Zed", attr: "employer" };
+    assert.equal(await tools.rememberFact.execute!({ ...same, value: "Acme" }, ctx), "remembered");
+    assert.equal(await tools.rememberFact.execute!({ ...same, value: "Beta" }, ctx), "remembered");
+  },
+);
+
+test(
+  "memory middleware: no episode for a tool-call step, none for an interrupted stream, a failed write keeps the answer (OliviaDB/oliviadb#403)",
+  { skip },
+  async () => {
+    const thread = `t-${randomUUID()}`;
+    const c = client();
+    const episodes = async () => {
+      const r = await c.recall({ query: "question", budget: 2000, thread });
+      return r.text;
+    };
+    // 1. a tool-call step has no text: nothing is remembered
+    const toolStep = new MockLanguageModelV4({
+      doGenerate: async () => reply([{ type: "tool-call", toolCallId: "1", toolName: "x", input: "{}" }], "tool-calls"),
+    });
+    await generateText({
+      model: withOliviaDbMemory(toolStep, { client: c, thread }),
+      prompt: "question one",
+      stopWhen: stepCountIs(1),
+    });
+    assert.doesNotMatch(await episodes(), /question one/);
+    // 2. a stream that finishes as "interrupted" is not remembered
+    const interrupted = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(k) {
+            k.enqueue({ type: "stream-start", warnings: [] });
+            k.enqueue({ type: "text-start", id: "t" });
+            k.enqueue({ type: "text-delta", id: "t", delta: "partial" });
+            k.enqueue({ type: "text-end", id: "t" });
+            k.enqueue({ type: "finish", finishReason: { unified: "interrupted", raw: "x" }, usage });
+            k.close();
+          },
+        }),
+      }),
+    });
+    await streamText({ model: withOliviaDbMemory(interrupted, { client: c, thread }), prompt: "question two" }).text;
+    assert.doesNotMatch(await episodes(), /question two/);
+    // 3. a write that fails does not lose the answer
+    const seen: unknown[] = [];
+    const bad = client();
+    bad.remember = async () => {
+      throw new Error("boom");
+    };
+    const ok = new MockLanguageModelV4({ doGenerate: async () => reply([{ type: "text", text: "hi" }]) });
+    const r = await generateText({
+      model: withOliviaDbMemory(ok, { client: bad, thread, onRememberError: (e) => seen.push(e) }),
+      prompt: "question three",
+    });
+    assert.equal(r.text, "hi");
+    assert.equal(seen.length > 0, true);
+  },
+);
+
+test("threadOnly: another thread's episode is not recalled", { skip }, async (tc) => {
+  // A server older than 0.6.0 ignores thread_only; the new one refuses it without a thread.
+  const supported = await client()
+    .recall({ query: "probe", thread_only: true })
+    .then(
+      () => false,
+      () => true,
+    );
+  if (!supported) return tc.skip("the server does not know recall thread_only (before 0.6.0)");
+  // OliviaDB/oliviadb#399: with `thread` alone another thread's episode of the same key is recalled.
+  const a = `a-${randomUUID()}`;
+  const b = `b-${randomUUID()}`;
+  const word = `quokka${randomUUID().slice(0, 8)}`;
+  await client().remember({ thread: a, text: `The secret pet is ${word}.`, step_id: randomUUID() });
+  await client().remember({ thread: b, text: "Something unrelated about tea.", step_id: randomUUID() });
+  const ctx = { toolCallId: "t", messages: [], context: {} } as any;
+  const open = oliviaDbMemoryTools({ client: client(), thread: b });
+  assert.match((await open.recallMemory.execute!({ query: `What is ${word}?` }, ctx)) as string, new RegExp(word));
+  const only = oliviaDbMemoryTools({ client: client(), thread: b, threadOnly: true });
+  assert.doesNotMatch(
+    (await only.recallMemory.execute!({ query: `What is ${word}?` }, ctx)) as string,
+    new RegExp(word),
+  );
+});
+
+test(
+  "chat persistence: a failed or lost save leaves no pieces behind and the next save sweeps them (OliviaDB/oliviadb#402)",
+  { skip },
+  async () => {
+    const id = randomUUID();
+    const root = ["ai-sdk-test", randomUUID()];
+    const c = client();
+    const msg = (i: number, n: number) => ({
+      id: `m${i}`,
+      role: "user",
+      parts: [{ type: "text", text: "x".repeat(n) }],
+    });
+    // A save whose second piece is refused (413: a message over 1 MiB): the first piece is deleted again.
+    await assert.rejects(saveChat(c, id, [msg(0, 300_000), msg(1, 1_100_000)], root));
+    assert.deepEqual(await c.stateList([...root, id]), []);
+    // Four saves at once of a chat in pieces: afterwards (with no grace for the sweep) only the pieces
+    // of the head are left, and the chat loads whole.
+    const chat = (p: string) => Array.from({ length: 6 }, (_, i) => ({ ...msg(i, 90_000), id: `${p}${i}` }));
+    await Promise.all(["A", "B", "A", "B"].map((p) => saveChat(c, id, chat(p), root, { sweepGraceMs: 0 })));
+    await saveChat(c, id, chat("C"), root, { sweepGraceMs: 0 });
+    const head = (await c.stateGet(root, id))!.value as { gen: string; pieces: number };
+    const keys = (await c.stateList([...root, id])).map((it) => it.key);
+    assert.deepEqual(
+      keys.filter((k) => !k.startsWith(`${head.gen}-`)),
+      [],
+    );
+    assert.equal(keys.length, head.pieces);
+    assert.deepEqual(await loadChat(c, id, root), chat("C"));
+    // The pieces of a save that may be in progress (young) are left alone by the default sweep.
+    await c.statePut({ namespace: [...root, id], key: `${Date.now()}_other-0`, value: { messages: [] }, index: false });
+    await saveChat(c, id, chat("D"), root);
+    assert.equal(
+      (await c.stateList([...root, id])).some((it) => it.key.includes("_other-")),
+      true,
+    );
+    await saveChat(c, id, chat("E"), root, { sweepGraceMs: 0 });
+    assert.equal(
+      (await c.stateList([...root, id])).some((it) => it.key.includes("_other-")),
+      false,
+    );
+    await deleteChat(c, id, root);
+  },
+);

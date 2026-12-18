@@ -128,3 +128,17 @@ test("count goes on without as_of after the first 403", async () => {
     ["c", null],
   ]);
 });
+
+// OliviaDB/oliviadb#353: one continuation value, an inclusive start and reverse order. Expected
+// request members: native-protocol.md 4.6 (`after` is the `next` of an earlier answer, `from`,
+// `order=desc`).
+test("cursor, from and order are listing members", async () => {
+  const { db, urls } = plain(true);
+  const p1 = await db.list(coll(), { limit: 2, from: "a", order: "desc" });
+  await db.list(coll(), { limit: 2, cursor: p1.next });
+  const q = (i: number) => new URL(urls[i]).searchParams;
+  assert.equal(q(0).get("from"), "a");
+  assert.equal(q(0).get("order"), "desc");
+  assert.equal(q(1).get("after"), "a");
+  await assert.rejects(db.list(coll(), { cursor: "x", after: ["y"] }), /not both/);
+});

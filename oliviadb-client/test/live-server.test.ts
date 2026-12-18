@@ -128,10 +128,11 @@ test(
         Array.from({ length: n }, (_, i) => ({ id: `${t}${k}${i}`, label: "M", count: i }));
       const r = await db.insertMany(shelves, many("m", 10), { chunk: 4 });
       assert.equal(r.allInserted, true, JSON.stringify(r.items.map((i) => String(i.error))));
-      // A chunk over the profile's bound of 4 records is refused whole: 413 for its nodes.
+      // A chunk over the profile's bound of 4 records is refused whole (413 txn-too-large, nothing
+      // applied) and is sent again in halves: every node is inserted (OliviaDB/oliviadb#269).
       const big = await db.insertMany(shelves, many("b", 5), { chunk: 5 });
-      assert.equal(big.inserted, 0);
-      assert.equal((big.items[0].error as OliviaDbError).status, 413);
+      assert.equal(big.allInserted, true, JSON.stringify(big.items.map((i) => String(i.error))));
+      assert.equal(big.inserted, 5);
       // In order: the second chunk holds a node that exists, so it fails whole and the third is not sent.
       const again = many("n", 10);
       again[5] = { id: `${t}m3`, label: "dup", count: 0 };
@@ -286,6 +287,37 @@ test("pages walk a listing with a stored cursor and resume after a crash", { ski
 // OliviaDB/oliviadb#114 on a live server (native-protocol.md 4.7): exact totals, the pages combined
 // at one version, none for no value. The expected values are worked out from the counts written
 // here, not from the aggregate.
+test(
+  "find asks a type by a field over HTTP and the native protocol, 422 without an index (#114)",
+  { skip },
+  async () => {
+    await withServer(undefined, async (s) => {
+      // The index book_by_isbn is unique on Shelf/Book(isbn) (tools/sdk.olv); the records are written here.
+      const h = s.http();
+      await h.request("POST", "/v1/aggregates/Shelf/s1", { fields: { label: "L", count: 1 } });
+      await h.request("POST", "/v1/aggregates/Shelf/s1/Book/978-1", { fields: { title: "T", price: "1.50" } });
+      const hit = (v: unknown) => {
+        const r = v as { index: string; results: { path: string }[] };
+        assert.equal(r.index, "book_by_isbn");
+        assert.deepEqual(
+          r.results.map((x) => x.path),
+          ["Shelf/s1/Book/978-1"],
+        );
+      };
+      hit(await h.find("Shelf/Book", ["isbn"], ["978-1"]));
+      const n = await s.native();
+      try {
+        const [st, v] = await n.find("Shelf/Book", ["isbn"], ["978-1"]);
+        assert.equal(st, 200);
+        hit(v);
+        await assert.rejects(n.find("Shelf/Book", ["title"], ["T"]), (e: { status?: number }) => e.status === 422);
+      } finally {
+        n.close();
+      }
+    });
+  },
+);
+
 test("sum, min and max of a field are exact against the server, none for no value", { skip }, async () => {
   await withServer(undefined, async (s) => {
     const db = new Db(s.http());

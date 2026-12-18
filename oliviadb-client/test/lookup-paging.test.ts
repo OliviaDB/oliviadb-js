@@ -80,3 +80,26 @@ test("an erased change decodes with its identity and no sides (#308)", () => {
 test("a change that announces a node and has none is still an error (#308)", () => {
   assert.throws(() => new Change(frame(1, false), new Map() as never).toJson(), NativeProtocolError);
 });
+
+test("the HTTP client asks a type by fields: GET /v1/find/{type} (#114)", async () => {
+  const { db, sent } = fixture([{ index: "i", results: [] }]);
+  void db;
+  const c = new OliviaDbClient({
+    baseUrl: "http://127.0.0.1:1",
+    apiKey: "k",
+    retries: 0,
+    fetch: async (url) => {
+      sent.push(typeof url === "string" ? url : url instanceof URL ? url.href : url.url);
+      return new Response('{"index":"i","results":[]}', {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  });
+  assert.deepEqual(await c.find("Shelf/Book", ["isbn", "ed"], ["a,b", "2"], { limit: "5" }), {
+    index: "i",
+    results: [],
+  });
+  assert.equal(sent[0], "http://127.0.0.1:1/v1/find/Shelf/Book?limit=5&by=isbn%2Ced&key=a%252Cb%2C2");
+  assert.throws(() => c.find("Shelf", ["a", "b"], ["1"]), RangeError);
+});

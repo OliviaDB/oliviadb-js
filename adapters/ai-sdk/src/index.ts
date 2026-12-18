@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 /**
- * OliviaDB memory for the Vercel AI SDK (ai 7.0.185). The SDK has no memory interface of its
+ * OliviaDB memory for the Vercel AI SDK (ai >=7.0.188 <8, a peer dependency). The SDK has no memory interface of its
  * own; its documentation ("Memory", ai-sdk.dev/docs/agents/memory) describes memory
  * providers that hand the agent tools or wrap the model, and chat persistence as loading
  * and saving the UI messages of a chat ("Chatbot Message Persistence"). This package does
@@ -22,6 +22,16 @@ export interface MemoryOptions {
   thread: string;
   /** Token budget of recalled context. */
   budget?: number;
+  /** true: recall only the episodes of `thread`, so that several end users who share one key do not
+   * see each other's episodes. Facts (entity, attribute, value) carry no thread and are then not
+   * recalled either; they belong to the key, so for real isolation of end users give each its
+   * own key. Default false: `thread` only favours its recent episodes and the episodes and facts
+   * of every thread of the key can be recalled. Needs a server with `thread_only` (0.6.0); an
+   * older one ignores it and does not filter. */
+  threadOnly?: boolean;
+  /** Called with the error when the middleware cannot remember an exchange; the model's answer is
+   * still returned to the caller. Default: `console.error`. */
+  onRememberError?: (error: unknown) => void;
 }
 
 /** The tools `oliviaDbMemoryTools` gives an agent. */
@@ -31,7 +41,12 @@ export type OliviaDbMemoryTools = {
 };
 
 /** Tools an agent calls itself to search and extend its long-term memory. */
-export function oliviaDbMemoryTools({ client, thread, budget = 400 }: MemoryOptions): OliviaDbMemoryTools {
+export function oliviaDbMemoryTools({
+  client,
+  thread,
+  budget = 400,
+  threadOnly = false,
+}: MemoryOptions): OliviaDbMemoryTools {
   return {
     recallMemory: tool({
       description:
@@ -42,7 +57,7 @@ export function oliviaDbMemoryTools({ client, thread, budget = 400 }: MemoryOpti
         required: ["query"],
         additionalProperties: false,
       }),
-      execute: async ({ query }) => (await client.recall({ query, budget, thread })).text,
+      execute: async ({ query }) => (await client.recall({ query, budget, thread, thread_only: threadOnly })).text,
     }),
     rememberFact: tool({
       description:
@@ -63,7 +78,7 @@ export function oliviaDbMemoryTools({ client, thread, budget = 400 }: MemoryOpti
         await client.remember({
           thread,
           text,
-          step_id: await stepId(thread, text),
+          step_id: await stepId(thread, text, entity, attr, value),
           entities: entity ? [entity] : undefined,
           facts,
         });
@@ -73,8 +88,12 @@ export function oliviaDbMemoryTools({ client, thread, budget = 400 }: MemoryOpti
   };
 }
 
-async function stepId(thread: string, text: string): Promise<string> {
-  const d = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(`${thread}\u0000${text}`));
+async function stepId(thread: string, text: string, ...more: (string | undefined)[]): Promise<string> {
+  // The server refuses a step_id used again with another body: everything the call carries is in it.
+  const d = await crypto.subtle.digest(
+    "SHA-256",
+    new TextEncoder().encode([thread, text, ...more.map((m) => m ?? "")].join("\u0000")),
+  );
   return Array.from(new Uint8Array(d).slice(0, 16), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
@@ -96,13 +115,30 @@ function lastUserText(prompt: CallOptions["prompt"]): string {
 }
 
 /** A language model middleware (specification v4) that recalls before and remembers after each call. */
-export function oliviaDbMemoryMiddleware({ client, thread, budget = 400 }: MemoryOptions): LanguageModelMiddleware {
+export function oliviaDbMemoryMiddleware({
+  client,
+  thread,
+  budget = 400,
+  threadOnly = false,
+  onRememberError = (e) => console.error("oliviadb: could not remember the exchange:", e),
+}: MemoryOptions): LanguageModelMiddleware {
+  // A step without text (a tool call) is not an exchange; an error while remembering must not
+  // lose the answer the model already gave.
+  const remember = async (asked: string, answered: string): Promise<void> => {
+    if (!asked || !answered.trim()) return;
+    const text = `user: ${asked}\nassistant: ${answered}`;
+    try {
+      await client.remember({ thread, text, step_id: await stepId(thread, text) });
+    } catch (e) {
+      onRememberError(e);
+    }
+  };
   return {
     specificationVersion: "v4",
     transformParams: async ({ params }) => {
       const query = lastUserText(params.prompt);
       if (!query) return params;
-      const r = await client.recall({ query, budget, thread });
+      const r = await client.recall({ query, budget, thread, thread_only: threadOnly });
       if (!r.text.trim()) return params;
       return {
         ...params,
@@ -121,13 +157,15 @@ export function oliviaDbMemoryMiddleware({ client, thread, budget = 400 }: Memor
           transform(part, controller) {
             if (part.type === "text-delta") answered += part.delta;
             else if (part.type === "error") failed = true;
+            else if (part.type === "finish") {
+              // A stream that ends in error or "interrupted" (no completion signal) may be incomplete.
+              const r = (part as { finishReason?: { unified?: string } }).finishReason?.unified;
+              if (r === "error" || r === "interrupted") failed = true;
+            }
             controller.enqueue(part);
           },
           async flush() {
-            if (asked && !failed) {
-              const text = `user: ${asked}\nassistant: ${answered}`;
-              await client.remember({ thread, text, step_id: await stepId(thread, text) });
-            }
+            if (!failed) await remember(asked ?? "", answered);
           },
         }),
       );
@@ -140,10 +178,7 @@ export function oliviaDbMemoryMiddleware({ client, thread, budget = 400 }: Memor
         .map((c) => (c.type === "text" ? c.text : ""))
         .filter(Boolean)
         .join(" ");
-      if (asked) {
-        const text = `user: ${asked}\nassistant: ${answered}`;
-        await client.remember({ thread, text, step_id: await stepId(thread, text) });
-      }
+      await remember(asked ?? "", answered);
       return result;
     },
   };
@@ -160,18 +195,35 @@ export function withOliviaDbMemory(model: WrappableModel, opts: MemoryOptions): 
 /** Characters of JSON in one stored piece: a document is limited to 1 MiB (the request body limit). */
 export const CHAT_PIECE = 256 * 1024;
 
+/** How long the pieces of a save that has not named them in a head yet are left alone by the sweep of
+ *  another save (a save writes its pieces, then the head: it may be seconds between them). */
+export const CHAT_SWEEP_GRACE_MS = 60_000;
+
+/** Options of `saveChat`. */
+export interface SaveChatOptions {
+  /** Pieces of other generations younger than this are not swept (default `CHAT_SWEEP_GRACE_MS`). */
+  sweepGraceMs?: number;
+}
+
 /**
  * Chat persistence: the UI messages of a chat in OliviaDB agent state, replaced on save. A chat
  * that fits in one piece (`CHAT_PIECE` characters of JSON) is one document; a longer one is
  * split by messages into pieces in the namespace `[...root, chatId]`, written before the
  * document that names them, so a reader sees the old chat or the new one. (One message longer
  * than a piece is one piece of its own and must still fit in a document: 1 MiB.)
+ *
+ * A save that fails after some pieces deletes the pieces it wrote. Two saves at once leave the
+ * pieces of the one that lost named by no head: every save ends by sweeping the pieces of the
+ * chat that are not the head's and are older than `sweepGraceMs` (a generation starts with the
+ * time it was made), so they are gone after the next save, and a piece of a save in progress is
+ * not taken away from it (OliviaDB/oliviadb#402).
  */
 export async function saveChat(
   client: OliviaDbClient,
   chatId: string,
   messages: unknown[],
   root: string[] = ["ai-sdk", "chats"],
+  opts: SaveChatOptions = {},
 ): Promise<void> {
   const groups: unknown[][] = [];
   let size = 0;
@@ -188,20 +240,26 @@ export async function saveChat(
     const old = await stateHead(client, chatId, root);
     await client.statePut({ namespace: root, key: chatId, value: { messages }, index: false });
     await dropPieces(client, chatId, root, old);
+    await sweepPieces(client, chatId, root, opts.sweepGraceMs ?? CHAT_SWEEP_GRACE_MS);
     return;
   }
   const old = await stateHead(client, chatId, root);
-  const gen = crypto.randomUUID();
-  for (let i = 0; i < groups.length; i++) {
-    await client.statePut({
-      namespace: [...root, chatId],
-      key: `${gen}-${i}`,
-      value: { messages: groups[i] },
-      index: false,
-    });
+  const gen = `${Date.now()}_${crypto.randomUUID()}`;
+  const written: string[] = [];
+  try {
+    for (let i = 0; i < groups.length; i++) {
+      const key = `${gen}-${i}`;
+      await client.statePut({ namespace: [...root, chatId], key, value: { messages: groups[i] }, index: false });
+      written.push(key);
+    }
+    await client.statePut({ namespace: root, key: chatId, value: { gen, pieces: groups.length }, index: false });
+  } catch (e) {
+    // The head still names the old chat: the pieces of this save are named by nothing.
+    for (const key of written) await client.stateDelete([...root, chatId], key).catch(() => undefined);
+    throw e;
   }
-  await client.statePut({ namespace: root, key: chatId, value: { gen, pieces: groups.length }, index: false });
   await dropPieces(client, chatId, root, old);
+  await sweepPieces(client, chatId, root, opts.sweepGraceMs ?? CHAT_SWEEP_GRACE_MS);
 }
 
 type Head = { messages?: unknown[]; gen?: string; pieces?: number } | null;
@@ -214,6 +272,23 @@ async function stateHead(client: OliviaDbClient, chatId: string, root: string[])
 async function dropPieces(client: OliviaDbClient, chatId: string, root: string[], head: Head): Promise<void> {
   if (!head?.gen) return;
   for (let i = 0; i < (head.pieces ?? 0); i++) await client.stateDelete([...root, chatId], `${head.gen}-${i}`);
+}
+
+/** Deletes the pieces of the chat that the head does not name and that are not young: what a save
+ *  that lost a race, or whose head write failed after a lost answer, left behind. */
+async function sweepPieces(client: OliviaDbClient, chatId: string, root: string[], graceMs: number): Promise<void> {
+  const head = await stateHead(client, chatId, root);
+  const ns = [...root, chatId];
+  const now = Date.now();
+  const stale: string[] = [];
+  for await (const it of client.iterStateList(ns)) {
+    const gen = it.key.slice(0, it.key.lastIndexOf("-"));
+    if (head?.gen === gen) continue;
+    const made = Number(gen.split("_")[0]);
+    if (Number.isFinite(made) && now - made < graceMs) continue; // maybe a save in progress
+    stale.push(it.key);
+  }
+  for (const key of stale) await client.stateDelete(ns, key).catch(() => undefined);
 }
 
 export async function loadChat<T = unknown>(

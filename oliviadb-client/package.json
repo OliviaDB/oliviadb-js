@@ -1,6 +1,6 @@
 {
   "name": "@olivia-db/client",
-  "version": "0.5.5",
+  "version": "0.6.0",
   "description": "Client for OliviaDB's network API: agent memory and layer-1 reads, and the native protocol (Node.js)",
   "license": "Apache-2.0",
   "homepage": "https://olivia-db.com/",
@@ -70,6 +70,16 @@
         "types": "./dist/cjs/schema-tools.d.ts",
         "default": "./dist/cjs/schema-tools.js"
       }
+    },
+    "./v2": {
+      "import": {
+        "types": "./dist/v2.d.ts",
+        "default": "./dist/v2.js"
+      },
+      "require": {
+        "types": "./dist/cjs/v2.d.ts",
+        "default": "./dist/cjs/v2.js"
+      }
     }
   },
   "files": [
@@ -113,6 +123,9 @@
       ],
       "schema/tools": [
         "dist/cjs/schema-tools.d.ts"
+      ],
+      "v2": [
+        "dist/cjs/v2.d.ts"
       ]
     }
   }

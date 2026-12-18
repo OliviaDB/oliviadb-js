@@ -1,0 +1,80 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+# @olivia-db/langgraph
+
+[OliviaDB](https://olivia-db.com/) persistence for [LangGraph.js](https://langchain-ai.github.io/langgraphjs/):
+a checkpointer (`OliviaDBSaver`, a `BaseCheckpointSaver`) and a long-term memory store
+(`OliviaDBStore`, a `BaseStore`) over OliviaDB agent state. The storage layout is the one of the Python
+package `oliviadb-langgraph`: a thread written by one language is read by the other. The checkpointer passes
+LangGraph.js's own validation suite (`@langchain/langgraph-checkpoint-validation` 1.2.1, 720 tests).
+Tested with `@langchain/langgraph-checkpoint` 1.2.3.
+
+## Install
+
+```sh
+npm install @olivia-db/langgraph @olivia-db/client @langchain/langgraph-checkpoint @langchain/core
+```
+
+## Example
+
+```ts
+import { OliviaDbClient } from "@olivia-db/client";
+import { OliviaDBSaver, OliviaDBStore } from "@olivia-db/langgraph";
+
+const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_API_KEY });
+const graph = builder.compile({ checkpointer: new OliviaDBSaver(client), store: new OliviaDBStore(client) });
+await graph.invoke({ messages: [] }, { configurable: { thread_id: "support-1" } });
+```
+
+`new OliviaDBSaver(client, { root, serde, singleWriter })`: `root` is where the documents live (default
+`["langgraph", "default"]`); `singleWriter: true` lets a checkpoint take one child, and a second run that continues
+from the same parent gets `ConcurrentRunError` before it writes anything (it also refuses forking a thread
+from an older checkpoint). `new OliviaDBStore(client, { root })`: default `["langgraph-store"]`.
+
+`new OliviaDBStore(client, { root, searchMode, minScore, defaultTtl })`: `searchMode` is `"hybrid"` (the default:
+BM25 fused with the embedder), `"semantic"` (the embedder's cosine only) or `"lexical"` (BM25 alone, on a 0.6
+server; a server before 0.6 refuses it); `minScore` cuts hits on the scale of the mode; `defaultTtl` (minutes)
+applies to every put. A thread id, key or namespace component that is empty or holds NUL or U+0001 is refused
+before any request. `OliviaDBSaver.list` without a thread orders by checkpoint id over all threads, and the saver
+reads a checkpoint's channels with one `stateGetMany`.
+
+## Sharing threads with Python
+
+Both languages write the same documents:
+
+| Namespace under the root | Key | Document |
+|---|---|---|
+| `ckpt/<thread>/<ns>` | checkpoint id | `{c, m, parent, run}`: the checkpoint without channel values, its metadata, the parent id, the metadata's `run_id` |
+| `blobs/<thread>/<ns>` | `["channel", "version"]` | one channel value, stored once per version |
+| `writes/<thread>/<ns>/<checkpoint id>` | `["task id", index]` | a pending write |
+| `parts/<thread>/<ns>` | `["c" \| "m" \| "b" \| "w", ..., i]` | piece `i` of a value too large for one document |
+| `claims/<thread>/<ns>` | parent checkpoint id | its one child (`singleWriter`) |
+
+`<ns>` is `-` for the root graph and `~name` otherwise. A key that is a list is its JSON text as Python's
+`json.dumps` writes it. A value is `{t, d}` (the serde's type and its bytes in base64), or `{t, n, pk}` when the
+base64 text is longer than 256 KiB. The store keeps an item as the document `key` under `root + namespace`.
+
+The value formats are the serde's: LangGraph.js writes and reads `json`; Python's default serde writes
+`msgpack`, which this package does not read. For threads that both languages use, give the Python
+checkpointer `oliviadb_langgraph.JsonSerde`, which writes `json` (plain data only: LangGraph's message classes
+serialize differently in the two languages).
+
+Not in this package, as LangGraph.js's interfaces have no counterpart: transcripts, `delete_for_runs`, `prune`,
+`copy_thread`, a TTL per put, and the client-side embedding function of the Python store (the server's own search ranks a
+`query`). Documents of those kinds written by Python are left alone (`deleteThread` deletes them).
+
+Behaviour worth knowing: `saver.list({})` (no thread) returns the checkpoints of all threads, newest checkpoint id first
+(as `PostgresSaver` does), and `limit` counts after that order; with a `thread_id` it lists that thread.
+`new OliviaDBStore(client, { defaultTtl: 60 })` gives every put a TTL of 60 minutes (positive, in minutes; the
+Python package's `ttl={"default_ttl": ...}`); unset, items are kept for ever.
+
+## Tests
+
+`npm test` runs, against a server (`OLIVIADB_SERVER_URL`, `OLIVIADB_API_KEY`), the validation suite
+(`test/validation.spec.ts`, vitest), the cross-language test (`test/cross.test.ts`: Python writes and JavaScript
+reads, and the reverse; `OLIVIADB_PYTHON` names an interpreter with `oliviadb-langgraph` installed) and the tests
+of the store, the pieces and `singleWriter`; each skips without its environment.
+
+## Links
+
+[Changelog](https://github.com/OliviaDB/oliviadb-js/blob/main/CHANGELOG.md), [OliviaDB](https://olivia-db.com/),
+[documentation](https://docs.olivia-db.com/).

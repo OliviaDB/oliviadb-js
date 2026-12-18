@@ -6,8 +6,10 @@
   "type": "module",
   "workspaces": [
     "oliviadb-client",
+    "oliviadb-embedded",
     "adapters/ai-sdk",
-    "adapters/mastra"
+    "adapters/mastra",
+    "adapters/langgraph"
   ],
   "engines": {
     "node": ">=22.18"
@@ -25,6 +27,6 @@
     "eslint": "10.16.0",
     "prettier": "3.10.2",
     "typescript": "5.9.3",
-    "typescript-eslint": "8.74.0"
+    "typescript-eslint": "8.75.0"
   }
 }

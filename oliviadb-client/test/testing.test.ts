@@ -4,12 +4,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { ForbiddenError } from "../src/index.ts";
-import { OliviaDbContainer, loadNdjson, ndjsonOperations } from "../src/testing.ts";
+import { OliviaDbContainer, OliviaDbServer, loadNdjson, ndjsonOperations, serverConfig } from "../src/testing.ts";
+import { existsSync } from "node:fs";
+import { dirname } from "node:path";
 
 const schema = fileURLToPath(new URL("../../tools/sdk.olv", import.meta.url));
 const image = process.env.OLIVIADB_IMAGE ?? "";
@@ -270,4 +272,109 @@ test("live: the container takes the ports and the name that were given", { skip:
   } finally {
     db.stop();
   }
+});
+
+// OliviaDB/oliviadb#119: the process harness, no Docker.
+test("a bad range, a bad name and a missing binary are refused, and a failed start leaves no directory", async () => {
+  await assert.rejects(OliviaDbServer.start({ binary: "bin", portRange: { from: 30, to: 20 } }), /portRange/);
+  await assert.rejects(OliviaDbServer.start({ binary: "bin", name: "/bad name" }), /container name|letters/);
+  const saved = process.env.OLIVIADB_SERVER_BIN;
+  delete process.env.OLIVIADB_SERVER_BIN;
+  try {
+    await assert.rejects(OliviaDbServer.start(), /OLIVIADB_SERVER_BIN/);
+  } finally {
+    if (saved !== undefined) process.env.OLIVIADB_SERVER_BIN = saved;
+  }
+  const before = new Set(readdirSync(tmpdir()).filter((f) => f.startsWith("olv-missing-")));
+  await assert.rejects(
+    OliviaDbServer.start({ binary: "/nonexistent/oliviadb-server", name: "olv-missing" }),
+    /OliviaDbServer/,
+  );
+  assert.deepEqual(
+    readdirSync(tmpdir()).filter((f) => f.startsWith("olv-missing-") && !before.has(f)),
+    [],
+  );
+});
+
+test("the server configuration is ephemeral, has the digest of the key and the principal asked for", () => {
+  const cfg = serverConfig(21100, 21101, "secret", { principal: "sdk-agent" });
+  assert.ok(!cfg.includes("secret"));
+  const c = JSON.parse(cfg);
+  assert.deepEqual([c.dir, c.ephemeral, c.api_keys[0].principal], [":memory:", true, "sdk-agent"]);
+  assert.equal(JSON.parse(serverConfig(1, 2, "k")).api_keys[0].principal, "tester");
+});
+
+test(
+  "a server starts in the given range, answers and leaves nothing behind",
+  { skip: !process.env.OLIVIADB_SERVER_BIN },
+  async () => {
+    const srv = await OliviaDbServer.start({
+      name: "olv-server-it",
+      portRange: { from: 21100, to: 21200 },
+      schema,
+      principal: "sdk-agent",
+    });
+    const dir = dirname(srv.caFile);
+    try {
+      assert.ok(srv.nativePort >= 21100 && srv.nativePort < 21200);
+      assert.ok(dir.includes("olv-server-it-"));
+      const native = await srv.connect();
+      native.close();
+      assert.ok(srv.http() !== undefined);
+    } finally {
+      await srv.stop();
+    }
+    assert.ok(!existsSync(dir), "the directory is removed at stop");
+  },
+);
+
+// OliviaDB/oliviadb#269: a transaction above `txn scope ... max N records` is refused with 413
+// `txn-too-large` and nothing applied: it is sent again in halves, a single operation that is
+// still too large fails, and a plain 413 (a body limit) is not halved.
+test("sendBatch: a 413 txn-too-large is halved down to the bound", async () => {
+  const { sendBatch } = await import("../src/batching.ts");
+  const { OliviaDbError } = await import("../src/index.ts");
+  const paths = Array.from({ length: 10 }, () => "R/a");
+  const sent: number[] = [];
+  const out = await sendBatch(
+    paths,
+    0,
+    10,
+    async (s, e) => {
+      sent.push(e - s);
+      if (e - s > 3)
+        throw OliviaDbError.of(413, { type: "https://olivia-db.com/problems/txn-too-large", detail: "too large" });
+    },
+    { value: false },
+    true,
+  );
+  assert.deepEqual(sent, [10, 5, 3, 2, 5, 3, 2]);
+  assert.ok(out.every((r) => r.sent && r.error === undefined));
+  assert.equal(
+    out.reduce((n, r) => n + r.end - r.start, 0),
+    10,
+  );
+  const one = await sendBatch(
+    paths,
+    0,
+    1,
+    async () => {
+      throw OliviaDbError.of(413, { type: "txn-too-large", detail: "x" });
+    },
+    { value: false },
+    true,
+  );
+  assert.equal(one.length, 1);
+  assert.ok(one[0].error !== undefined);
+  const plain = await sendBatch(
+    paths,
+    0,
+    4,
+    async () => {
+      throw OliviaDbError.of(413, { type: "payload-too-large", detail: "x" });
+    },
+    { value: false },
+    true,
+  );
+  assert.equal(plain.length, 1);
 });

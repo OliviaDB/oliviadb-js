@@ -124,3 +124,32 @@ test("a signal ends the wait between empty batches", async () => {
   }, /stop/);
   assert.ok(Date.now() - t0 < 5000);
 });
+
+// OliviaDB/oliviadb#354: `watchStream` is not a native-only method: over HTTP it yields the same
+// changes, read as batches of `GET /v1/changes` (spec network-api: /v1/changes `from`, `position`).
+test("watchStream works over HTTP: batches from the position the last one ended at", async () => {
+  const batches = [
+    { changes: [], position: "p1" },
+    {
+      changes: [{ key: "k1", position: "p2", path: "Shelf/k1", type: "Shelf", op: "delete", version: 1 }],
+      position: "p2",
+    },
+  ];
+  let i = 0;
+  const { db, urls } = fixture(() => batches[Math.min(i++, 1)]);
+  const w = {
+    path: Path.root("Shelf"),
+    watchTypes: () => ({ Shelf: ["before", shelf] }),
+  } as unknown as CanWatch<unknown>;
+  const ac = new AbortController();
+  const keys: string[] = [];
+  await assert.rejects(async () => {
+    for await (const c of db.watchStream(w, { from: "start", pollMs: 5, signal: ac.signal })) {
+      keys.push(c.key);
+      ac.abort(new Error("done"));
+    }
+  }, /done/);
+  assert.deepEqual(keys, ["k1"]);
+  assert.match(urls[0], /from=start/);
+  assert.match(urls[1], /from=p1/);
+});

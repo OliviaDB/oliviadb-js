@@ -76,7 +76,9 @@ export interface Fact {
 export interface RememberArgs {
   thread: string;
   text: string;
-  step_id?: string;
+  /** Required: the server refuses a remember without it (422 `missing argument step_id`). It is also
+   *  the idempotency key: the same id with another body is refused. */
+  step_id: string;
   entities?: string[];
   facts?: Fact[];
   durability?: "durable" | "session";
@@ -86,7 +88,11 @@ export interface RememberArgs {
 export interface RecallArgs {
   query: string;
   budget?: number;
+  /** Favours the recent episodes of this thread; the others stay candidates unless `thread_only`. */
   thread?: string;
+  /** Only the episodes of `thread` can enter the pack (the server refuses it without a `thread`).
+   * Facts and digests carry no thread and are left out. A server older than 0.6.0 ignores it. */
+  thread_only?: boolean;
   valid_at?: U64;
   known_at?: U64;
   min_ts?: U64;
@@ -111,6 +117,9 @@ export interface StateItem {
   namespace: string[];
   key: string;
   value: unknown;
+  /** The document's counter (`version` before 0.6.0, still given beside it). */
+  revision: number;
+  /** Deprecated name of `revision`. */
   version: number;
   created_ms: number;
   updated_ms: number;
@@ -292,6 +301,23 @@ export class OliviaDbError extends Error {
   get target(): string | undefined {
     return this.text("target");
   }
+  /**
+   * Where the refusal came from: the place of the operation in the transaction's `ops` (a single
+   * write is operation 0), `undefined` when the problem does not name one. Not the member `op` of
+   * a failed `check`, which is the comparison (spec `native-protocol.md` 4.11).
+   */
+  get opIndex(): number | undefined {
+    const v = this.problem.op_index;
+    return typeof v === "number" && Number.isInteger(v) && v >= 0 ? v : undefined;
+  }
+  /**
+   * Why, in the server's stable word (`node-missing`, `exists`, `unique-index`, `referenced`,
+   * `changed`, `alias`, ...); a word this client does not know is returned as it is. Branch on the
+   * type and this, never on `detail`.
+   */
+  get reason(): string | undefined {
+    return this.text("reason");
+  }
 }
 
 /** 404: no such node, index entry or route. */
@@ -330,18 +356,55 @@ export class OutcomeUnknownError extends OliviaDbError {
 }
 
 function transportError(cls: "unavailable" | "outcome-unknown", detail: string, cause: unknown): OliviaDbError {
+  const tls = isTlsFailure(cause);
   return cls === "unavailable"
-    ? new UnavailableError(503, { type: "unavailable", detail, retryable: true }, { cause })
+    ? new UnavailableError(
+        503,
+        {
+          type: "unavailable",
+          detail: tls
+            ? `${detail} (the request did not reach the server: its certificate is not trusted; pass caFile)`
+            : detail,
+          retryable: !tls,
+        },
+        { cause },
+      )
     : new OutcomeUnknownError(504, { type: "outcome-unknown", detail, retryable: false }, { cause });
 }
 
 /** Whether a failure of `fetch` came before the request was sent: nothing was applied. */
 function notSent(err: unknown): boolean {
+  const code = errorCode(err);
+  return (
+    (typeof code === "string" &&
+      ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(
+        code,
+      )) ||
+    isTlsFailure(err)
+  );
+}
+
+function errorCode(err: unknown): unknown {
   const e = err as { code?: unknown; cause?: { code?: unknown } };
-  const code = e?.cause?.code ?? e?.code;
+  return e?.cause?.code ?? e?.code;
+}
+
+/** A certificate the client does not trust (Node's TLS error codes): the TLS handshake failed, so no
+ *  request reached the server, and sending it again cannot help (OliviaDB/oliviadb#400). */
+function isTlsFailure(err: unknown): boolean {
+  const code = errorCode(err);
   return (
     typeof code === "string" &&
-    ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "EHOSTUNREACH", "ENETUNREACH", "UND_ERR_CONNECT_TIMEOUT"].includes(code)
+    [
+      "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+      "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
+      "SELF_SIGNED_CERT_IN_CHAIN",
+      "DEPTH_ZERO_SELF_SIGNED_CERT",
+      "CERT_HAS_EXPIRED",
+      "CERT_NOT_YET_VALID",
+      "CERT_UNTRUSTED",
+      "ERR_TLS_CERT_ALTNAME_INVALID",
+    ].includes(code)
   );
 }
 
@@ -900,6 +963,31 @@ export class OliviaDbClient {
     return this.json<T>(method, path, body, undefined, undefined, o);
   }
 
+  /**
+   * `GET /v1/find/{type}`: ask a node type (its path, `Customer/Card`) by the value of the fields
+   * `by`; the server chooses the index (no synchronous index of the type that starts with those
+   * fields: 422 `no-index`, never a scan). The answer of a lookup, whose `index` names the index
+   * used; `params` are those of a lookup (`limit`, `after`, `from`, `to`, `prefix`, `count`).
+   */
+  find<T = Json>(
+    type: string,
+    by: string[],
+    key: string[],
+    params: Record<string, string> = {},
+    o?: RequestOptions,
+  ): Promise<T> {
+    if (by.length === 0 || by.length !== key.length)
+      throw new RangeError("find: one value in key for each field in by");
+    // Each key part is percent-encoded to join them (a comma inside one), and the whole value
+    // again as a query value; the native protocol sends the first form.
+    const q = { ...params, by: by.join(","), key: key.map(encodeURIComponent).join(",") };
+    const query = Object.entries(q)
+      .map(([k, v]) => `${k}=${encodeURIComponent(v)}`)
+      .join("&");
+    const path = type.split("/").map(encodeURIComponent).join("/");
+    return this.request<T>("GET", `/v1/find/${path}?${query}`, undefined, o);
+  }
+
   /** A route that reads with a POST (`/v1/aggregates:batchGet`): like `request`, but a request
    *  that was sent and got no answer is sent again, as a GET would be. */
   requestRead<T = Json>(path: string, body: object, o?: RequestOptions): Promise<T> {
@@ -910,13 +998,7 @@ export class OliviaDbClient {
     // Idempotent per step id: sent again after a lost answer, the server replays the first call's
     // result. Without a step id it would write twice, so it is not.
     const step = typeof a.step_id === "string" && a.step_id !== "";
-    return this.json(
-      "POST",
-      "/v1/memory/remember",
-      a,
-      step ? { "idempotency-key": a.step_id as string } : undefined,
-      step,
-    );
+    return this.json("POST", "/v1/memory/remember", a, step ? { "idempotency-key": a.step_id } : undefined, step);
   }
   recall(a: RecallArgs): Promise<RecallResult> {
     return this.json("POST", "/v1/memory/recall", a);
@@ -992,17 +1074,27 @@ export class OliviaDbClient {
   }
 
   // ---- agent state (namespaced documents) ----
-  statePut(a: {
+  async statePut(a: {
     namespace: string[];
     key: string;
     value: unknown;
     ttl_ms?: number;
+    /** Only if the document is at this revision (0: only if absent). */
+    expected_revision?: number;
+    /** The deprecated name of `expected_revision`: it is sent as it. Giving both is an error. */
     expected_version?: number;
     index?: string[] | false;
     vector?: number[];
     visibility?: "private" | "tenant";
-  }): Promise<{ version: number }> {
-    return this.json("POST", "/v1/state/put", a);
+  }): Promise<{ revision: number; version: number }> {
+    const { expected_version, ...rest } = a;
+    if (expected_version !== undefined && a.expected_revision !== undefined)
+      throw new TypeError("statePut: give expected_revision or its deprecated alias expected_version, not both");
+    return this.json(
+      "POST",
+      "/v1/state/put",
+      expected_version === undefined ? rest : { ...rest, expected_revision: expected_version },
+    );
   }
   /** Change one document atomically (an optimistic transaction on the server): inc, set, remove, merge. */
   stateUpdate(a: {
@@ -1024,6 +1116,35 @@ export class OliviaDbClient {
       if (e instanceof OliviaDbError && e.status === 404) return null;
       throw e;
     }
+  }
+  /** Set once a server answered 404 or 405 to `/v1/state/get_many`: it is older than the route. */
+  private noGetMany = false;
+  /**
+   * The documents at `keys` of one namespace, one entry per key in the order given (`null` where there
+   * is none): one request per 100 keys. A server without the route (404 or 405: the route itself never
+   * answers 404) is read key by key, and the refusal is paid once per client.
+   */
+  async stateGetMany(namespace: string[], keys: string[]): Promise<(StateItem | null)[]> {
+    if (keys.length === 0) return [];
+    if (!this.noGetMany) {
+      const out: (StateItem | null)[] = [];
+      try {
+        for (let i = 0; i < keys.length; i += 100) {
+          const r = await this.json<{ items: (StateItem | null)[] }>("POST", "/v1/state/get_many", {
+            namespace,
+            keys: keys.slice(i, i + 100),
+          });
+          out.push(...r.items);
+        }
+        return out;
+      } catch (e) {
+        if (!(e instanceof OliviaDbError) || (e.status !== 404 && e.status !== 405)) throw e;
+        this.noGetMany = true;
+      }
+    }
+    const out: (StateItem | null)[] = [];
+    for (const k of keys) out.push(await this.stateGet(namespace, k));
+    return out;
   }
   async stateDelete(namespace: string[], key?: string, prefix = false): Promise<number> {
     return (
@@ -1109,6 +1230,10 @@ export class OliviaDbClient {
       limit?: number;
       offset?: number;
       semantic?: boolean;
+      /** BM25 word matching only, no embedder (servers from 0.6; scores are BM25 scores). */
+      lexical?: boolean;
+      only_matches?: boolean;
+      min_score?: number;
       after?: string;
     } = {},
   ): Promise<StateItem[]> {
@@ -1123,6 +1248,10 @@ export class OliviaDbClient {
       limit?: number;
       offset?: number;
       semantic?: boolean;
+      /** BM25 word matching only, no embedder (servers from 0.6; scores are BM25 scores). */
+      lexical?: boolean;
+      only_matches?: boolean;
+      min_score?: number;
       after?: string;
     } = {},
   ): Promise<StatePage<StateItem>> {
@@ -1155,6 +1284,109 @@ export class OliviaDbClient {
   }
   watchRead(id: string): Promise<Json> {
     return this.json("GET", `/v1/watches/${encodeURIComponent(id)}`);
+  }
+
+  /** The change stream under `paths` as server-sent events (`GET /v1/changes`,
+   *  `Accept: text/event-stream`), opened now: it resolves when the server has fixed the stream's
+   *  start (the `started` event, spec native-protocol.md 4), so a write made after it resolves is
+   *  on the stream. `start` is the position the stream starts after. A server older than 0.6 sends
+   *  no such event and nothing at all until the first change: after `startedWaitMs` (default 3000)
+   *  the stream is returned with `start` null and `startConfirmed` false, and a write made right
+   *  after may fall before the start. `events` yields the records (kind `change`, `id` the
+   *  position); stop with `close()`, the signal, or by leaving a `for await`. */
+  async changeStream(
+    paths: string[],
+    from: string,
+    o: { signal?: AbortSignal; startedWaitMs?: number } = {},
+  ): Promise<{
+    start: string | null;
+    startConfirmed: boolean;
+    events: AsyncGenerator<{ id: string; event: string; data: Json }>;
+    close: () => Promise<void>;
+  }> {
+    const q = [...paths.map((p) => `path=${encodeURIComponent(p)}`), `from=${encodeURIComponent(from)}`];
+    const ac = new AbortController();
+    o.signal?.addEventListener("abort", () => ac.abort(), { once: true });
+    if (o.signal?.aborted) ac.abort();
+    const r = await this.f(this.base + `/v1/changes?${q.join("&")}`, {
+      headers: this.headers({ accept: "text/event-stream" }, traceparentOf(this.traceparent)),
+      signal: ac.signal,
+    });
+    if (!r.ok || !r.body) throw OliviaDbError.of(r.status, (await r.json().catch(() => ({}))) as Json);
+    const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
+    let buf = "";
+    let pending: Promise<ReadableStreamReadResult<string>> | undefined;
+    type Ev = { id: string; event: string; data: Json };
+    /** The next event; null at the end of the stream; undefined when none came within `ms`. */
+    const next = async (ms?: number): Promise<Ev | null | undefined> => {
+      const until = ms === undefined ? undefined : Date.now() + ms;
+      for (;;) {
+        const i = buf.indexOf("\n\n");
+        if (i >= 0) {
+          const block = buf.slice(0, i);
+          buf = buf.slice(i + 2);
+          let id = "";
+          let event = "message";
+          const data: string[] = [];
+          for (const line of block.split("\n")) {
+            if (line.startsWith("id:")) id = line.slice(3).trim();
+            else if (line.startsWith("event:")) event = line.slice(6).trim();
+            else if (line.startsWith("data:")) data.push(line.slice(5).trim());
+          }
+          if (data.length) return { id, event, data: JSON.parse(data.join("\n")) as Json };
+          continue;
+        }
+        pending ??= reader.read();
+        let got: ReadableStreamReadResult<string> | undefined;
+        if (until === undefined) got = await pending;
+        else {
+          let timer: ReturnType<typeof setTimeout> | undefined;
+          got = await Promise.race([
+            pending,
+            new Promise<undefined>(
+              (res) => (timer = setTimeout(() => res(undefined), Math.max(0, until - Date.now()))),
+            ),
+          ]);
+          clearTimeout(timer);
+          if (got === undefined) return undefined;
+        }
+        pending = undefined;
+        if (got.done) return null;
+        buf += got.value;
+      }
+    };
+    const close = (): Promise<void> => {
+      // Abort first: cancelling a reader whose read is pending waits for the source otherwise.
+      ac.abort();
+      void reader.cancel().catch(() => {});
+      return Promise.resolve();
+    };
+    let start: string | null = null;
+    let held: Ev | undefined;
+    try {
+      const first = await next(o.startedWaitMs ?? 3000);
+      if (first && first.event === "started") {
+        const p = (first.data as { position?: unknown }).position;
+        start = typeof p === "string" ? p : "";
+      } else if (first) held = first;
+    } catch (e) {
+      await close();
+      throw e;
+    }
+    async function* events(): AsyncGenerator<Ev> {
+      try {
+        if (held) yield held;
+        for (;;) {
+          const e = await next();
+          if (e === null || e === undefined) return;
+          // A resumed stream says `started` again; the start is the first one's.
+          if (e.event !== "started") yield e;
+        }
+      } finally {
+        await close();
+      }
+    }
+    return { start, startConfirmed: start !== null, events: events(), close };
   }
 
   /** Server-sent events of a watch; stop with the signal or by breaking the loop. */

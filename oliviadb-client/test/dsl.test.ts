@@ -41,8 +41,8 @@ test("decimals, dates and timestamps as the network API writes them", () => {
   // 2000-03-01 is day 11017 (30 years of 365 days and 7 leap days, then 59 + 1 days of 2000).
   assert.equal(PlainDate.of(2000, 3, 1).days, 11017);
   assert.equal(PlainDate.parse("2000-03-01").days, 11017);
-  assert.equal(new PlainDate(11017).toString(), "2000-03-01");
-  assert.equal(new PlainDate(-1).toString(), "1969-12-31");
+  assert.equal(PlainDate.fromEpochDays(11017).toString(), "2000-03-01");
+  assert.equal(PlainDate.fromEpochDays(-1).toString(), "1969-12-31");
   const t = Instant.parse("1970-01-02T00:00:01.5Z");
   assert.equal(t.micros, 86_401_500_000n);
   assert.equal(t.toString(), "1970-01-02T00:00:01.500000Z");

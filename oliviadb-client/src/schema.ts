@@ -58,6 +58,8 @@ export interface FieldOptions {
   pii?: boolean | string;
   label?: string;
   description?: string;
+  /** The field may have no value (`optional` in the schema language). A key part cannot be optional. */
+  optional?: boolean;
 }
 
 export interface Field extends FieldOptions {
@@ -186,7 +188,7 @@ function emit(n: Node, ind: string, out: string[]): void {
     out.push(`${ind}child ${ident(n.name)}${o.ordered ? " ordered" : ""} {`);
   }
   for (const [name, fl] of Object.entries(o.fields ?? {})) {
-    let line = `${ind}  ${fl.number} ${ident(name)}: ${fl.type}`;
+    let line = `${ind}  ${fl.number} ${ident(name)}: ${fl.type}${fl.optional ? " optional" : ""}`;
     if (fl.pii) line += fl.pii === true ? " pii" : ` pii(${fl.pii})`;
     if (fl.label) line += ` ${quote(fl.label)}`;
     if (fl.description) line += ` description ${quote(fl.description)}`;

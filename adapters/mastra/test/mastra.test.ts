@@ -136,3 +136,30 @@ test("more rows than a page of the server, read back by a new instance", { skip 
     ids,
   );
 });
+
+test("pending signals are kept in OliviaDB, across storage objects (OliviaDB/oliviadb#405)", { skip }, async () => {
+  // Mastra's InMemoryMemory defines the behaviour (supportsPendingSignals is true): a signal
+  // enqueued through one storage object is listed by another, and a later operation does not
+  // drop it.
+  const root = ["mastra-test", randomUUID()];
+  const a = new OliviaDBMemoryStorage(client(), root);
+  const b = new OliviaDBMemoryStorage(client(), root);
+  await a.saveThread({
+    thread: { id: "s", resourceId: "u", title: "s", createdAt: new Date(), updatedAt: new Date() },
+  });
+  const message = {
+    id: randomUUID(),
+    threadId: "s",
+    resourceId: "u",
+    role: "user",
+    type: "v2",
+    createdAt: new Date(),
+    content: { format: 2, parts: [{ type: "text", text: "signal" }], metadata: { signal: { type: "user-message" } } },
+  } as any;
+  await a.enqueuePendingSignal({ message });
+  assert.equal((await b.listPendingSignals({ threadId: "s" })).length, 1);
+  await a.getThreadById({ threadId: "s" });
+  assert.equal((await a.listPendingSignals({ threadId: "s" })).length, 1);
+  await a.setSignalRun({ threadId: "s", runId: "r1" });
+  assert.equal(await b.getSignalRun({ threadId: "s" }), "r1");
+});

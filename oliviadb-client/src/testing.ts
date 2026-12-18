@@ -3,7 +3,7 @@
  * An OliviaDB server in a Docker container for tests, with Node's own modules and the `docker`
  * command (no dependency). Import it from `@olivia-db/client/testing`.
  *
- *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.5.5", { schema: "ledger.olv" });
+ *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.0", { schema: "ledger.olv" });
  *     db.addKey("teller");
  *     db.addKey("support", { attrs: { branch: "B1" } });
  *     await db.start();
@@ -16,11 +16,23 @@
  * The server runs the image's `oliviadb-server` with a certificate made at the first start
  * (trusted by the clients this class returns); the network API and the native protocol keep
  * their ports across a restart. Keys are configuration: add them before `start()`.
+ *
+ * No Docker: `OliviaDbServer` runs the `oliviadb-server` binary as a process in its ephemeral mode (below).
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
+import type { ChildProcess } from "node:child_process";
 import { createHash, createSign, generateKeyPairSync, randomBytes, randomInt } from "node:crypto";
 import type { KeyObject } from "node:crypto";
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
@@ -529,4 +541,217 @@ export class TenantSession {
       h.close();
     }
   }
+}
+
+export interface ServerOptions {
+  /** The `oliviadb-server` file (default: the environment variable `OLIVIADB_SERVER_BIN`). */
+  binary?: string;
+  /** The schema (`.olv` file) the server loads. */
+  schema?: string;
+  /** Names the temporary directory and the process's log, for a CI that tells its servers apart (default `oliviadb-test`). */
+  name?: string;
+  /** The two ports (HTTP, native) are picked free from `[from, to)` (default 20000-29999). */
+  portRange?: { from: number; to: number };
+  /** The principal of the key: for a typed schema, the service its profile is written for (default `tester`). */
+  principal?: string;
+  /** The profiles of the key (default `read`, `memory`). */
+  profiles?: string[];
+}
+
+/** The configuration `OliviaDbServer` writes: the ephemeral store, one key (as a digest) of one tenant. */
+export function serverConfig(
+  httpPort: number,
+  nativePort: number,
+  key: string,
+  options: Pick<ServerOptions, "principal" | "profiles"> & { schema?: boolean } = {},
+): string {
+  return JSON.stringify({
+    listen: `127.0.0.1:${httpPort}`,
+    dir: ":memory:",
+    ephemeral: true,
+    native_listen: `127.0.0.1:${nativePort}`,
+    tls: { cert: "server.pem", key: "server.key" },
+    ...(options.schema ? { schema: "schema.olv" } : {}),
+    api_keys: [
+      {
+        sha256: createHash("sha256").update(key).digest("hex"),
+        tenant: "test",
+        principal: options.principal ?? "tester",
+        profiles: options.profiles ?? ["read", "memory"],
+        attrs: {},
+      },
+    ],
+  });
+}
+
+/**
+ * An `oliviadb-server` process in its ephemeral mode, for tests on a machine without Docker or where the
+ * Docker daemon is the slow part (OliviaDB/oliviadb#119): the store is a temporary directory (nothing is
+ * synced), the server is ready in a fraction of a second, and `stop()` stops it and removes the directory.
+ * It has the connection side of `OliviaDbContainer` (`http()`, `connect()`, `caFile`, `httpUrl`, `nativePort`,
+ * `key`) for one tenant (`test`) and one principal. `openssl` on the path makes the test certificate.
+ *
+ *     const srv = await OliviaDbServer.start({ name: "ledger-it-1", portRange: { from: 21100, to: 21200 }, schema: "bank.olv" });
+ *     try { const http = srv.http(); } finally { await srv.stop(); }
+ */
+export class OliviaDbServer {
+  readonly key: string;
+  private proc: ChildProcess;
+  private dir: string;
+  private httpPort: number;
+  private nativePort_: number;
+
+  private constructor(proc: ChildProcess, dir: string, httpPort: number, nativePort: number, key: string) {
+    this.proc = proc;
+    this.dir = dir;
+    this.httpPort = httpPort;
+    this.nativePort_ = nativePort;
+    this.key = key;
+  }
+
+  static async start(options: ServerOptions = {}): Promise<OliviaDbServer> {
+    const range = options.portRange;
+    if (
+      range !== undefined &&
+      !(
+        Number.isInteger(range.from) &&
+        Number.isInteger(range.to) &&
+        range.from >= 1 &&
+        range.from < range.to &&
+        range.to <= 65536
+      )
+    )
+      throw new Error(`portRange [${range.from}, ${range.to}): need 1 <= from < to <= 65536`);
+    const name = options.name ?? "oliviadb-test";
+    checkName(name);
+    const binary = options.binary ?? process.env.OLIVIADB_SERVER_BIN ?? "";
+    if (binary === "")
+      throw new Error("OliviaDbServer: give the oliviadb-server file with binary or OLIVIADB_SERVER_BIN");
+    const dir = mkdtempSync(join(tmpdir(), `${name}-`));
+    let proc: ChildProcess | undefined;
+    const cleanup = async (): Promise<void> => {
+      if (proc !== undefined && proc.exitCode === null) {
+        const ended = new Promise<void>((resolve) => proc!.once("exit", () => resolve()));
+        proc.kill();
+        await ended;
+      }
+      rmSync(dir, { recursive: true, force: true });
+    };
+    try {
+      const http = await freePort(range?.from, range?.to);
+      const native = await freePort(range?.from, range?.to, http);
+      const key = `olv-test-${randomBytes(18).toString("hex")}`;
+      const ssl = spawnSync(
+        "openssl",
+        [
+          "req",
+          "-x509",
+          "-newkey",
+          "ec",
+          "-pkeyopt",
+          "ec_paramgen_curve:P-256",
+          "-nodes",
+          "-days",
+          "2",
+          "-subj",
+          "/CN=localhost",
+          "-addext",
+          "subjectAltName=DNS:localhost,IP:127.0.0.1",
+          "-addext",
+          "basicConstraints=critical,CA:FALSE",
+          "-keyout",
+          "server.key",
+          "-out",
+          "server.pem",
+        ],
+        { cwd: dir, stdio: "ignore", timeout: 30000 },
+      );
+      if (ssl.error || ssl.status !== 0)
+        throw new Error(
+          `OliviaDbServer: openssl did not make the certificate${ssl.error ? `: ${ssl.error.message}` : ""}`,
+        );
+      if (options.schema !== undefined) copyFileSync(options.schema, join(dir, "schema.olv"));
+      writeFileSync(
+        join(dir, "config.json"),
+        serverConfig(http, native, key, { ...options, schema: options.schema !== undefined }),
+      );
+      const log = openSync(join(dir, "server.log"), "w");
+      proc = spawn(binary, ["--config", "config.json"], { cwd: dir, stdio: ["ignore", log, log] });
+      let spawnError: Error | undefined;
+      proc.once("error", (e) => (spawnError = e));
+      const logText = (): string => {
+        try {
+          return readFileSync(join(dir, "server.log"), "utf8");
+        } catch {
+          return "(no log)";
+        }
+      };
+      const end = Date.now() + 20000;
+      for (;;) {
+        if (spawnError !== undefined) throw new Error(`OliviaDbServer: ${spawnError.message}`);
+        if (proc.exitCode !== null)
+          throw new Error(`OliviaDbServer: the server ended with ${proc.exitCode}:\n${logText()}`);
+        if ((await portOpen(http)) && (await portOpen(native))) {
+          if (!logText().includes("EPHEMERAL mode"))
+            throw new Error(
+              `OliviaDbServer: the server did not start in its ephemeral mode (it needs OliviaDB 0.5.0 or newer):\n${logText()}`,
+            );
+          return new OliviaDbServer(proc, dir, http, native, key);
+        }
+        if (Date.now() > end) throw new Error(`OliviaDbServer: not listening after 20 s:\n${logText()}`);
+        await new Promise((r) => setTimeout(r, 20));
+      }
+    } catch (e) {
+      await cleanup();
+      throw e;
+    }
+  }
+
+  get httpUrl(): string {
+    return `https://localhost:${this.httpPort}`;
+  }
+
+  get nativePort(): number {
+    return this.nativePort_;
+  }
+
+  /** The server's certificate (PEM file), the trust anchor of `http()` and `connect()`. */
+  get caFile(): string {
+    return join(this.dir, "server.pem");
+  }
+
+  http(options: Partial<ClientOptions> = {}): OliviaDbClient {
+    return new OliviaDbClient({ baseUrl: this.httpUrl, apiKey: this.key, caFile: this.caFile, ...options });
+  }
+
+  connect(): Promise<NativeClient> {
+    return NativeClient.connectTls("localhost", this.nativePort_, "token", this.key, { caFile: this.caFile });
+  }
+
+  /** Stops the server and removes its directory; safe to call twice. */
+  async stop(): Promise<void> {
+    if (this.proc.exitCode === null && this.proc.signalCode === null) {
+      const ended = new Promise<void>((resolve) => this.proc.once("exit", () => resolve()));
+      this.proc.kill();
+      await ended;
+    }
+    rmSync(this.dir, { recursive: true, force: true });
+  }
+
+  [Symbol.asyncDispose](): Promise<void> {
+    return this.stop();
+  }
+}
+
+function portOpen(port: number): Promise<boolean> {
+  return new Promise((resolve) => {
+    const s = net.connect({ port, host: "127.0.0.1" });
+    s.setTimeout(200);
+    s.once("connect", () => s.end(() => resolve(true)));
+    s.once("error", () => resolve(false));
+    s.once("timeout", () => {
+      s.destroy();
+      resolve(false);
+    });
+  });
 }

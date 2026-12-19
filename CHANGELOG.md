@@ -8,6 +8,10 @@ server releases).
 
 ## [Unreleased]
 
+### Added
+
+- `adapters-latest` workflow: a daily run of the adapters' tests on the newest framework releases (reports only); the root `@types/node` dev dependency is an exact version.
+
 ## [0.6.0] - 2026-12-18
 
 ### Added

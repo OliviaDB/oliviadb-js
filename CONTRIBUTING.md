@@ -22,6 +22,17 @@ The tests need an OliviaDB server: `tools/test-server.sh` starts one from a Dock
 (`OLIVIADB_SERVER_URL` with `OLIVIADB_API_KEY` and `OLIVIADB_ADMIN_KEY`). CI adds the tests
 on Node 22, typos, the workflow linters and the sign-off check.
 
+## Framework pins
+
+Every framework a package builds or tests against (`ai`, `@langchain/*`, `@mastra/*`, and the
+rest of the dev tools) is an exact version in `package.json`, resolved in `package-lock.json`;
+CI installs with `npm ci`, so a framework release cannot break a build by itself. The
+`adapters-latest` workflow (daily, and on demand) installs the newest release of each adapter's
+frameworks in one job (`npm install --no-save <package>@latest`, nothing is committed) and runs
+the adapters' tests. It only reports: it is not a required check. When it fails, read the
+failure, fix the adapter or narrow its peer range, and when it is green move the exact versions
+(`npm install --save-exact <package>@<version> -w adapters/<name>`), commit the lock file with it.
+
 ## What a change needs
 
 * A test that fails before it and passes after it; tests wait for observable state, never

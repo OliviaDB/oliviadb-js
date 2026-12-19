@@ -1,0 +1,55 @@
+# SPDX-License-Identifier: Apache-2.0
+# Nightly: each framework adapter's tests on the NEWEST releases of its framework packages
+# (npm install --no-save of <pkg>@latest in this job only, peer ranges not enforced), against the core image. ci.yml runs on the exact versions of package-lock.json (npm ci);
+# this one reports when a new framework release breaks an adapter, before the pins are moved
+# (CONTRIBUTING.md, "Framework pins"). It reports only: nothing here gates a pull request
+# or a release.
+name: adapters-latest
+on:
+  schedule:
+    - cron: "37 3 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  OLIVIADB_IMAGE: ${{ vars.OLIVIADB_IMAGE || 'ghcr.io/oliviadb/oliviadb:main' }}
+jobs:
+  latest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Tests on the latest releases
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build --workspaces --if-present
+          . tools/test-server.sh
+          failed=""
+          run_one() {
+            adapter=$1; shift
+            args=""
+            for p in "$@"; do args="$args $p@latest"; done
+            echo "::group::$adapter on$args"
+            # shellcheck disable=SC2086
+            npm install --no-save --no-audit --no-fund --legacy-peer-deps -w "adapters/$adapter" $args || return 1
+            npm ls --depth=0 -w "adapters/$adapter" || true  # what "latest" was today, for the log
+            npm test -w "adapters/$adapter" || return 1
+            echo "::endgroup::"
+          }
+          run_one ai-sdk ai || failed="$failed ai-sdk"
+          run_one langgraph @langchain/core @langchain/langgraph-checkpoint @langchain/langgraph-checkpoint-validation || failed="$failed langgraph"
+          run_one mastra @mastra/core @mastra/memory || failed="$failed mastra"
+          if [ -n "$failed" ]; then echo "::error::adapters failing on the latest releases:$failed"; exit 1; fi

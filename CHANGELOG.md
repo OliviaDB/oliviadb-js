@@ -8,6 +8,10 @@ server releases).
 
 ## [Unreleased]
 
+### Fixed
+
+- The release publishes `@olivia-db/embedded` on npm: 0.6.0 built and attached it to the GitHub Release but left it out of the npm publish loop, so `npm i @olivia-db/embedded` found nothing. `tools/check_publish_list.py` (in `check.sh`) fails when a package that is not private is missing from that loop.
+
 ### Added
 
 - `adapters-latest` workflow: a daily run of the adapters' tests on the newest framework releases (reports only); the root `@types/node` dev dependency is an exact version.

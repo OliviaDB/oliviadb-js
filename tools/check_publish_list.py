@@ -1,0 +1,27 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Every published workspace is in the release workflow's npm publish loop.
+
+0.6.0 shipped @olivia-db/embedded on the GitHub Release but never on npm: the pack loop
+named it, the publish loop did not. This check fails when a workspace that is not private
+is missing from a `for w in ...; do` line that runs `npm publish`.
+"""
+import json
+import pathlib
+import re
+import sys
+
+root = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".")
+workspaces = json.loads((root / "package.json").read_text())["workspaces"]
+published = [w for w in workspaces if not json.loads((root / w / "package.json").read_text()).get("private")]
+wf = (root / ".github/workflows/release.yml").read_text()
+loops = re.findall(r"for w in ([^;]+); do\n\s*npm publish", wf)
+if not loops:
+    sys.exit("release.yml: no npm publish loop found")
+bad = 0
+for loop in loops:
+    missing = sorted(set(published) - set(loop.split()))
+    if missing:
+        print(f"release.yml: the npm publish loop misses {', '.join(missing)}", file=sys.stderr)
+        bad = 1
+sys.exit(bad)

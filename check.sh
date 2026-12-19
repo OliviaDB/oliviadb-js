@@ -16,6 +16,7 @@ step typecheck
 npm run -s typecheck --workspaces
 npx tsc -p examples
 step lint
+python3 tools/check_publish_list.py  # every package is published by the release
 npx eslint .
 npx prettier --check .
 step "live server"

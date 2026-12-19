@@ -105,6 +105,6 @@ jobs:
       - name: Publish, the client first (the adapters depend on it)
         run: |
           npm ci --no-audit --no-fund
-          for w in oliviadb-client adapters/ai-sdk adapters/langgraph adapters/mastra; do
+          for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph adapters/mastra; do
             npm publish --workspace "$w" --access public --provenance
           done

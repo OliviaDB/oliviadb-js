@@ -5,6 +5,10 @@
 // profile's grant is 403 and is the error the HTTP client throws. With OLIVIADB_REQUIRE_EMBEDDED=1 (CI) a
 // missing library fails the tests instead of skipping them.
 import { test } from "node:test";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readdirSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
 import { ForbiddenError, NotFoundError } from "@olivia-db/client";
 import { Db, GET, NodePath, Path, V, type CanGet, type FieldDef, type ModelType } from "@olivia-db/client/dsl";
@@ -116,4 +120,47 @@ test("a refused schema and a closed store are errors", { skip }, () => {
   store.close();
   store.close(); // twice does nothing
   assert.throws(() => c.exchange("GET", "/v1/aggregates/Shelf/A1"), /closed/);
+});
+
+// OliviaDB/oliviadb#622: a store that is not closed does not outlive the process.
+const stores = (pid: number): string[] =>
+  readdirSync(tmpdir()).filter((n) => new RegExp(`^oliviadb-embedded-${pid}-\\d+$`).test(n));
+
+test("a store left open is closed when the process ends", { skip }, () => {
+  const lib = process.env.OLIVIADB_EMBEDDED_LIB;
+  const script = `
+    import { Embedded } from ${JSON.stringify(new URL("../src/index.ts", import.meta.url).href)};
+    Embedded.open(${JSON.stringify(SCHEMA)}).freshTenant("svc");`;
+  const r = spawnSync(process.execPath, ["--input-type=module", "-e", script], {
+    env: { ...process.env, ...(lib ? { OLIVIADB_EMBEDDED_LIB: lib } : {}) },
+    encoding: "utf8",
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(stores(r.pid), []);
+});
+
+test("open removes the stores of processes that are gone, once they are idle, and no others", { skip }, () => {
+  const dead = spawnSync(process.execPath, ["-e", ""]).pid; // a pid that ran and ended
+  const make = (name: string, ageMs: number): string => {
+    const d = join(tmpdir(), name);
+    mkdirSync(d);
+    writeFileSync(join(d, "f"), "x");
+    const t = new Date(Date.now() - ageMs);
+    utimesSync(d, t, t);
+    return d;
+  };
+  const tag = process.pid + "0";
+  const idleDead = make(`oliviadb-embedded-${dead}-${tag}`, 3600_000);
+  const recentDead = make(`oliviadb-embedded-${dead}-${tag}1`, 1000);
+  const idleLive = make(`oliviadb-embedded-${process.pid}-${tag}2`, 3600_000);
+  const other = make(`oliviadb-embedded-lib-${tag}`, 3600_000);
+  try {
+    Embedded.open(SCHEMA).close();
+    assert.equal(existsSync(idleDead), false, "a gone process's idle store is removed");
+    assert.equal(existsSync(recentDead), true, "a recent one may be in use from another PID namespace");
+    assert.equal(existsSync(idleLive), true, "a running process's store stays");
+    assert.equal(existsSync(other), true, "what is not a store stays");
+  } finally {
+    for (const d of [idleDead, recentDead, idleLive, other]) rmSync(d, { recursive: true, force: true });
+  }
 });

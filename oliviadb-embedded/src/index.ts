@@ -16,7 +16,9 @@
  * in memory); the methods that answer a request are `async` so the client is a drop-in for
  * `OliviaDbClient` in `Db`.
  */
-import { existsSync } from "node:fs";
+import { existsSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { OliviaDbError } from "@olivia-db/client";
 import type { HttpTransport } from "@olivia-db/client/dsl";
@@ -111,6 +113,59 @@ function wrap<T>(f: () => T): T {
   }
 }
 
+// A store is a directory `oliviadb-embedded-<pid>-<n>` of the temporary directory (made by the library).
+// `close()` removes it. A store that is not closed when the process ends normally (a test that failed
+// before its cleanup, a forgotten close) is closed by an exit handler; a process that is killed cannot
+// run it, so `open` removes the directories of processes that no longer run, once they have not been
+// written for STALE_MS (OliviaDB/oliviadb#622). The age keeps a store of a process in another PID
+// namespace (a container with a shared temporary directory) that is in use.
+const open = new Set<Embedded>();
+const STALE_MS = 10 * 60 * 1000;
+
+function alive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM"; // another user's process: it runs
+  }
+}
+
+/** Removes the store directories that a process left behind when it was killed (best effort). */
+export function removeStaleStores(dir: string = tmpdir(), now: number = Date.now()): number {
+  let removed = 0;
+  let names: string[];
+  try {
+    names = readdirSync(dir);
+  } catch {
+    return 0;
+  }
+  for (const name of names) {
+    const m = /^oliviadb-embedded-(\d+)-\d+$/.exec(name);
+    if (!m || alive(Number(m[1]))) continue;
+    try {
+      const path = join(dir, name);
+      const st = statSync(path);
+      if (!st.isDirectory() || now - st.mtimeMs < STALE_MS) continue;
+      rmSync(path, { recursive: true, force: true });
+      removed++;
+    } catch {
+      // another user's, or gone already: leave it
+    }
+  }
+  return removed;
+}
+
+process.once("exit", () => {
+  for (const store of [...open]) {
+    try {
+      store.close();
+    } catch {
+      // the process is ending
+    }
+  }
+});
+
 /** A store: the engine with the schema it was opened with. */
 export class Embedded {
   readonly #addon: Addon;
@@ -125,10 +180,13 @@ export class Embedded {
   /** Opens a store for the schema source; `EmbeddedError` when the schema is refused. */
   static open(schema: string): Embedded {
     const addon = load();
-    return new Embedded(
+    removeStaleStores();
+    const store = new Embedded(
       addon,
       wrap(() => addon.open(schema)),
     );
+    open.add(store);
+    return store;
   }
 
   /** @internal */
@@ -155,10 +213,12 @@ export class Embedded {
     );
   }
 
-  /** Closes the store and removes its files; closing twice does nothing. */
+  /** Closes the store and removes its files; closing twice does nothing. A store that is still open when the
+   *  process ends normally is closed then. */
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
+    open.delete(this);
     this.#addon.close(this.#handle);
   }
 

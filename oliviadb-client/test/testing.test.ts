@@ -2,6 +2,7 @@
 // OliviaDB/oliviadb#119: the container module. The configuration tests need nothing; the live one
 // needs Docker and OLIVIADB_IMAGE (an image of the core server) and is skipped without.
 import { test } from "node:test";
+import net from "node:net";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
@@ -293,6 +294,27 @@ test("a bad range, a bad name and a missing binary are refused, and a failed sta
   assert.deepEqual(
     readdirSync(tmpdir()).filter((f) => f.startsWith("olv-missing-") && !before.has(f)),
     [],
+  );
+});
+
+// OliviaDB/oliviadb#571: both bounds of the server's port range are candidates: a range of two ports
+// finds its two ports (the start then fails only because the binary does not exist).
+test("a portRange of two ports is enough: its upper bound is included", async () => {
+  const free = (p: number) =>
+    new Promise<boolean>((resolve) => {
+      const s = net.createServer();
+      s.once("error", () => resolve(false));
+      s.listen(p, "127.0.0.1", () => s.close(() => resolve(true)));
+    });
+  let from = 18400;
+  while (!((await free(from)) && (await free(from + 1)))) from += 2;
+  await assert.rejects(
+    OliviaDbServer.start({
+      binary: "/nonexistent/oliviadb-server",
+      name: "olv-range",
+      portRange: { from, to: from + 1 },
+    }),
+    (e: Error) => /OliviaDbServer/.test(e.message) && !/no free port/.test(e.message),
   );
 });
 

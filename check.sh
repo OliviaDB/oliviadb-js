@@ -20,7 +20,7 @@ python3 tools/check_publish_list.py  # every package is published by the release
 npx eslint .
 npx prettier --check .
 step "live server"
-python3 -m unittest tools/test_free_port.py  # the test server's port (tools/free_port.py)
+python3 -m unittest tools/test_free_port.py tools/test_spawn_server.py  # the test server's port (tools/free_port.py)
 . tools/test-server.sh
 . tools/embedded-lib.sh
 step tests

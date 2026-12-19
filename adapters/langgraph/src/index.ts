@@ -242,8 +242,10 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     const beforeId = options?.before ? getCheckpointId(options.before) : "";
     let threads: string[];
     const one = config?.configurable?.thread_id as string | undefined;
-    if (one !== undefined) threads = [one];
-    else {
+    if (one !== undefined) {
+      checkKey("thread_id", one); // refused as getTuple and put refuse it, not an empty answer after a request
+      threads = [one];
+    } else {
       const set = new Set<string>();
       for await (const n of this.client.iterStateNamespaces({
         prefix: this.p("ckpt"),
@@ -386,6 +388,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
   }
 
   async deleteThread(threadId: string): Promise<void> {
+    checkKey("thread_id", threadId); // an empty id must not reach the namespace of every thread
     // The checkpoints go first: a thread that is half deleted has no checkpoint to resume from.
     for (const kind of ["ckpt", "claims", "writes", "blobs", "parts", "te", "tr"]) {
       await this.client.stateDelete(this.p(kind, threadId), undefined, true);
@@ -513,15 +516,33 @@ export class OliviaDBStore extends BaseStore {
   private async searchOp(op: SearchOperation): Promise<SearchItem[]> {
     for (const c of op.namespacePrefix) checkKey("a namespace component", c);
     const q = op.query ? this.searchMode : undefined;
-    const items = await this.client.stateSearch(this.path(op.namespacePrefix), {
+    const params = {
       ...(op.query ? { query: op.query } : {}),
       ...(q === "semantic" ? { semantic: true } : {}),
       ...(q === "lexical" ? { lexical: true, only_matches: true } : {}),
       ...(op.query && this.minScore !== undefined ? { min_score: this.minScore } : {}),
       ...(op.filter ? { filter: op.filter } : {}),
-      limit: op.limit ?? 10,
-      offset: op.offset ?? 0,
-    });
+    };
+    // `limit` hits after `offset`: a page is at most 1000 on the server (422 beyond), so the server's cursors are
+    // followed, as the Python package does, and any offset and limit are read as far as needed.
+    const limit = op.limit ?? 10;
+    const offset = op.offset ?? 0;
+    const items: StateItem[] = [];
+    let skip = offset;
+    let after: string | undefined;
+    const page = Math.max(1, Math.min(1000, offset + limit));
+    while (items.length < limit) {
+      const r = await this.client.stateSearchPage(this.path(op.namespacePrefix), {
+        ...params,
+        limit: page,
+        ...(after !== undefined ? { after } : {}),
+      });
+      const take = skip > 0 ? r.items.slice(skip) : r.items;
+      skip = Math.max(0, skip - r.items.length);
+      items.push(...take.slice(0, limit - items.length));
+      if (r.next === null || r.next === undefined || r.items.length === 0) break;
+      after = r.next;
+    }
     return items.map((i) => ({ ...this.item(i), ...(i.score !== undefined ? { score: i.score } : {}) }));
   }
 

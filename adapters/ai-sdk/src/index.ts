@@ -75,13 +75,21 @@ export function oliviaDbMemoryTools({
       }),
       execute: async ({ text, entity, attr, value }) => {
         const facts = entity && attr && value ? [{ entity, attr, value }] : undefined;
-        await client.remember({
+        const r = await client.remember({
           thread,
           text,
           step_id: await stepId(thread, text, entity, attr, value),
           entities: entity ? [entity] : undefined,
           facts,
         });
+        // The server answers each fact with a decision; a fact it refused (`{ "Rejected": reason }`, for
+        // example a value that does not occur in the text) is not stored, though the episode is. The
+        // model is told, so that it can send the fact again with the value in the text.
+        const rejected = (Array.isArray(r?.decisions) ? r.decisions : [])
+          .map((d: unknown) => (d && typeof d === "object" ? (d as Record<string, unknown>).Rejected : undefined))
+          .filter((x: unknown): x is string => typeof x === "string");
+        if (rejected.length > 0)
+          return `not remembered as a fact (the text is kept as an episode): ${rejected.join("; ")}`;
         return "remembered";
       },
     }),

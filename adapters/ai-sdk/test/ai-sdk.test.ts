@@ -179,9 +179,32 @@ test(
   async () => {
     const tools = oliviaDbMemoryTools({ client: client(), thread: `t-${randomUUID()}` });
     const ctx = { toolCallId: "c", messages: [], context: {} } as any;
-    const same = { text: "Zed works here.", entity: "Zed", attr: "employer" };
-    assert.equal(await tools.rememberFact.execute!({ ...same, value: "Acme" }, ctx), "remembered");
-    assert.equal(await tools.rememberFact.execute!({ ...same, value: "Beta" }, ctx), "remembered");
+    const same = { entity: "Zed", attr: "employer" };
+    assert.equal(
+      await tools.rememberFact.execute!({ ...same, text: "Zed works at Acme.", value: "Acme" }, ctx),
+      "remembered",
+    );
+    assert.equal(
+      await tools.rememberFact.execute!({ ...same, text: "Zed works at Beta.", value: "Beta" }, ctx),
+      "remembered",
+    );
+  },
+);
+
+test(
+  "rememberFact: a fact the server rejected is reported with its reason, not as remembered (OliviaDB/oliviadb#542)",
+  { skip },
+  async () => {
+    const tools = oliviaDbMemoryTools({ client: client(), thread: `t-${randomUUID()}` });
+    const ctx = { toolCallId: "c", messages: [], context: {} } as any;
+    // the value "Beta" does not occur in the text: the server's decision is Rejected
+    const r = await tools.rememberFact.execute!(
+      { text: "Zed works here.", entity: "Zed", attr: "employer", value: "Beta" },
+      ctx,
+    );
+    assert.equal(typeof r, "string");
+    assert.match(r as string, /^not remembered/);
+    assert.match(r as string, /not found in the episode text/);
   },
 );
 

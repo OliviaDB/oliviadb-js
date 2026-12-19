@@ -14,6 +14,10 @@ Tested with `@langchain/langgraph-checkpoint` 1.2.3.
 npm install @olivia-db/langgraph @olivia-db/client @langchain/langgraph-checkpoint @langchain/core
 ```
 
+`@langchain/core` (>=1.5.5 <2) and `@langchain/langgraph-checkpoint` (>=1.2.3 <2) are peer dependencies, so the
+application and this package share one copy of each. `OliviaDBStore.search` takes any `limit` and `offset`: the
+server's pages are at most 1000, and the store follows the cursors.
+
 ## Example
 
 ```ts

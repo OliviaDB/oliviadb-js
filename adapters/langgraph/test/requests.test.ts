@@ -161,3 +161,70 @@ test("ids, keys and namespace components the server cannot keep are refused with
   await assert.rejects(saver.getTuple({ configurable: { thread_id: "a\u0001b" } }), /thread_id/);
   assert.equal(f.calls.length, 0);
 });
+
+test("list() with a thread id the server cannot keep is refused without a request, as getTuple is (#551)", async () => {
+  const f = fake(true);
+  const s = new OliviaDBSaver(f.client);
+  for (const bad of ["", "a\u0000b", "a\u0001b"]) {
+    await assert.rejects(async () => {
+      for await (const _ of s.list({ configurable: { thread_id: bad } })) void _;
+    }, /thread_id/);
+    await assert.rejects(s.deleteThread(bad), /thread_id/);
+  }
+  assert.equal(f.calls.length, 0);
+});
+
+test("store search with a limit over 1000 follows the server's cursors; offset and limit are exact (#551)", async () => {
+  const f = fake(true);
+  const total = 2500;
+  const all = Array.from({ length: total }, (_, i) => ({
+    namespace: ["r", "u"],
+    key: `k${String(i).padStart(5, "0")}`,
+    value: { i },
+    version: 1,
+    created_ms: 1,
+    updated_ms: 1,
+  }));
+  const inner = (
+    f.client as unknown as { json: (m: string, p: string, b: Record<string, unknown>) => Promise<unknown> }
+  ).json;
+  const sizes: number[] = [];
+  (f.client as unknown as { json: unknown }).json = async (m: string, path: string, b: Record<string, unknown>) => {
+    if (path !== "/v1/state/search") return inner(m, path, b);
+    // The server of the network API: limit 1 to 1000 (422 beyond), `after` is the cursor, `next` the one after.
+    const limit = b.limit as number;
+    if (!(limit >= 1 && limit <= 1000))
+      throw OliviaDbError.of(422, {
+        type: "x",
+        title: "invalid",
+        detail: `limit must be 1 to 1000, got ${limit}`,
+        retryable: false,
+      });
+    const from = b.after ? Number(b.after) : ((b.offset as number | undefined) ?? 0);
+    sizes.push(limit);
+    const items = all.slice(from, from + limit);
+    return { items, next: from + limit < total ? String(from + limit) : null };
+  };
+  const st = new OliviaDBStore(f.client, { root: ["r"] });
+  const got = await st.search(["u"], { limit: 1200, offset: 1150 });
+  assert.equal(got.length, 1200);
+  assert.deepEqual(
+    got.map((i) => i.key),
+    all.slice(1150, 2350).map((i) => i.key),
+  );
+  assert.ok(sizes.every((n) => n <= 1000));
+  assert.equal((await st.search(["u"], { limit: 5000 })).length, total);
+  assert.equal((await st.search(["u"], { limit: 10, offset: 2495 })).length, 5);
+});
+
+test("@langchain/core and the checkpoint package are peer dependencies, not exact runtime ones (#551)", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const pkg = JSON.parse(await readFile(new URL("../package.json", import.meta.url), "utf8")) as Record<
+    string,
+    Record<string, string>
+  >;
+  for (const name of ["@langchain/core", "@langchain/langgraph-checkpoint"]) {
+    assert.equal(pkg.dependencies[name], undefined, `${name} must not be a runtime dependency`);
+    assert.match(pkg.peerDependencies[name], /^>=\d+\.\d+\.\d+ <\d+$/);
+  }
+});

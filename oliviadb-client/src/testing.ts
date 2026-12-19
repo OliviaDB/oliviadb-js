@@ -550,7 +550,8 @@ export interface ServerOptions {
   schema?: string;
   /** Names the temporary directory and the process's log, for a CI that tells its servers apart (default `oliviadb-test`). */
   name?: string;
-  /** The two ports (HTTP, native) are picked free from `[from, to)` (default 20000-29999). */
+  /** The two ports (HTTP, native) are picked free from `from` to `to`, both included (default 20000-29999):
+   *  `{ from: 18592, to: 18593 }` is a range of exactly two ports. */
   portRange?: { from: number; to: number };
   /** The principal of the key: for a typed schema, the service its profile is written for (default `tester`). */
   principal?: string;
@@ -618,10 +619,10 @@ export class OliviaDbServer {
         Number.isInteger(range.to) &&
         range.from >= 1 &&
         range.from < range.to &&
-        range.to <= 65536
+        range.to <= 65535
       )
     )
-      throw new Error(`portRange [${range.from}, ${range.to}): need 1 <= from < to <= 65536`);
+      throw new Error(`portRange ${range.from}-${range.to} (both included): need 1 <= from < to <= 65535`);
     const name = options.name ?? "oliviadb-test";
     checkName(name);
     const binary = options.binary ?? process.env.OLIVIADB_SERVER_BIN ?? "";
@@ -638,8 +639,10 @@ export class OliviaDbServer {
       rmSync(dir, { recursive: true, force: true });
     };
     try {
-      const http = await freePort(range?.from, range?.to);
-      const native = await freePort(range?.from, range?.to, http);
+      // freePort takes a half-open range; the server's range includes its upper bound (#571)
+      const upper = range === undefined ? undefined : range.to + 1;
+      const http = await freePort(range?.from, upper);
+      const native = await freePort(range?.from, upper, http);
       const key = `olv-test-${randomBytes(18).toString("hex")}`;
       const ssl = spawnSync(
         "openssl",

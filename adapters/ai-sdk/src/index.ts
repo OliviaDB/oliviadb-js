@@ -195,7 +195,7 @@ export function withOliviaDbMemory(model: WrappableModel, opts: MemoryOptions): 
 /** Characters of JSON in one stored piece: a document is limited to 1 MiB (the request body limit). */
 export const CHAT_PIECE = 256 * 1024;
 
-/** How long the pieces of a save that has not named them in a head yet are left alone by the sweep of
+/** How long, by the server's clock, the pieces of a save that has not named them in a head yet are left alone by the sweep of
  *  another save (a save writes its pieces, then the head: it may be seconds between them). */
 export const CHAT_SWEEP_GRACE_MS = 60_000;
 
@@ -243,23 +243,36 @@ export async function saveChat(
     await sweepPieces(client, chatId, root, opts.sweepGraceMs ?? CHAT_SWEEP_GRACE_MS);
     return;
   }
-  const old = await stateHead(client, chatId, root);
-  const gen = `${Date.now()}_${crypto.randomUUID()}`;
-  const written: string[] = [];
-  try {
-    for (let i = 0; i < groups.length; i++) {
-      const key = `${gen}-${i}`;
-      await client.statePut({ namespace: [...root, chatId], key, value: { messages: groups[i] }, index: false });
-      written.push(key);
+  // A save is verified after its head is written: if another save's sweep took a piece away meanwhile
+  // (this save was slower than the sweep's grace), the pieces are written again under a new
+  // generation. A head never stays naming a piece that is gone, as far as a read after the write shows.
+  for (let attempt = 0; ; attempt++) {
+    const old = await stateHead(client, chatId, root);
+    const gen = `${Date.now()}_${crypto.randomUUID()}`;
+    const written: string[] = [];
+    const ns = [...root, chatId];
+    try {
+      for (let i = 0; i < groups.length; i++) {
+        const key = `${gen}-${i}`;
+        await client.statePut({ namespace: ns, key, value: { messages: groups[i] }, index: false });
+        written.push(key);
+      }
+      await client.statePut({ namespace: root, key: chatId, value: { gen, pieces: groups.length }, index: false });
+    } catch (e) {
+      // The head still names the old chat: the pieces of this save are named by nothing.
+      for (const key of written) await client.stateDelete(ns, key).catch(() => undefined);
+      throw e;
     }
-    await client.statePut({ namespace: root, key: chatId, value: { gen, pieces: groups.length }, index: false });
-  } catch (e) {
-    // The head still names the old chat: the pieces of this save are named by nothing.
-    for (const key of written) await client.stateDelete([...root, chatId], key).catch(() => undefined);
-    throw e;
+    const back = await client.stateGetMany(ns, written);
+    if (back.every((it) => it !== null)) {
+      await dropPieces(client, chatId, root, old);
+      await sweepPieces(client, chatId, root, opts.sweepGraceMs ?? CHAT_SWEEP_GRACE_MS);
+      return;
+    }
+    // Pieces were swept before the head was written: the chat is not what this save meant. Write it again.
+    for (const key of written) await client.stateDelete(ns, key).catch(() => undefined);
+    if (attempt >= 3) throw new Error(`saveChat ${chatId}: pieces were removed by another save, gave up after 4 tries`);
   }
-  await dropPieces(client, chatId, root, old);
-  await sweepPieces(client, chatId, root, opts.sweepGraceMs ?? CHAT_SWEEP_GRACE_MS);
 }
 
 type Head = { messages?: unknown[]; gen?: string; pieces?: number } | null;
@@ -275,20 +288,29 @@ async function dropPieces(client: OliviaDbClient, chatId: string, root: string[]
 }
 
 /** Deletes the pieces of the chat that the head does not name and that are not young: what a save
- *  that lost a race, or whose head write failed after a lost answer, left behind. */
+ *  that lost a race, or whose head write failed after a lost answer, left behind. Age is judged by
+ *  the server's clock, never the writer's: a piece is young when it was created (`created_ms`, the
+ *  server's time) less than `graceMs` before the head's last write (`updated_ms`, also the server's;
+ *  every save calls this right after writing the head). A piece created after the head was written
+ *  belongs to a save in progress. */
 async function sweepPieces(client: OliviaDbClient, chatId: string, root: string[], graceMs: number): Promise<void> {
-  const head = await stateHead(client, chatId, root);
+  const head = await client.stateGet(root, chatId);
+  if (!head) return;
+  const headGen = (head.value as Head)?.gen;
   const ns = [...root, chatId];
-  const now = Date.now();
   const stale: string[] = [];
   for await (const it of client.iterStateList(ns)) {
     const gen = it.key.slice(0, it.key.lastIndexOf("-"));
-    if (head?.gen === gen) continue;
-    const made = Number(gen.split("_")[0]);
-    if (Number.isFinite(made) && now - made < graceMs) continue; // maybe a save in progress
+    if (headGen === gen) continue;
+    if (head.updated_ms - it.created_ms < graceMs) continue; // maybe a save in progress
     stale.push(it.key);
   }
-  for (const key of stale) await client.stateDelete(ns, key).catch(() => undefined);
+  for (const key of stale) {
+    // The head may have moved to this very piece's generation since the listing.
+    const now = await stateHead(client, chatId, root);
+    if (key.startsWith(`${now?.gen}-`)) continue;
+    await client.stateDelete(ns, key).catch(() => undefined);
+  }
 }
 
 export async function loadChat<T = unknown>(

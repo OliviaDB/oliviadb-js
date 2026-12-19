@@ -59,6 +59,10 @@ Licence: Apache-2.0.
 `saveChat` keeps a longer chat in pieces and names them in one document (the head), written last. A save
 that fails after some pieces deletes the pieces it wrote. Saves at the same time leave the pieces of the one
 that lost named by nothing: every save ends by deleting the pieces of the chat that the head does not name
-and that are older than `sweepGraceMs` (default 60 s, `CHAT_SWEEP_GRACE_MS`; a generation starts with the
-time it was made), so they are gone after the next save, and the pieces of a save that is still running are
-not taken from it. `deleteChat` removes the chat and all its pieces.
+and that are older than `sweepGraceMs` (default 60 s, `CHAT_SWEEP_GRACE_MS`), so they are gone after the next
+save, and the pieces of a save that is still running are not taken from it. Age is the server's: the
+piece's `created_ms` against the head's `updated_ms`, never a writer's clock, so a process whose clock is
+behind loses nothing. A save that takes longer than the grace can still find its pieces swept before it wrote
+its head; it checks that its pieces exist after writing the head and, if any are gone, writes them again
+under a new generation (up to four tries, then it throws): `saveChat` never returns normally with a head that
+names a missing piece, as far as a read after the head write shows. `deleteChat` removes the chat and all its pieces.

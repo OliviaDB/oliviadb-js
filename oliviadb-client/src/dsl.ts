@@ -671,7 +671,23 @@ export function decode<M>(mt: ModelType<M>, node: Json, layouts?: Layouts): M {
     for (const [prop, [t, m]] of Object.entries(mt.children))
       out[prop] = (kids?.[t] ?? []).map((c) => decode(m(), c, layouts));
   }
+  if (typeof v.path === "string") SERVER_PATHS.set(out, v.path);
   return out as M;
+}
+
+/** The path the server named, by the model object that `decode` made of it. A copy (`{ ...model, path }`)
+ *  is another object and has none, so `requireServerPath` refuses a model whose `path` was changed after the
+ *  read, at any level of the path (OliviaDB/oliviadb#557); a model that was not read from the server has none either. */
+const SERVER_PATHS = new WeakMap<object, string>();
+
+/** What a generated `X.node(model)` calls: the model's `path` is the one the server gave when it read the node. */
+export function requireServerPath(model: { path?: string }, typeName: string): void {
+  const read = SERVER_PATHS.get(model);
+  if (read === undefined || read !== model.path) {
+    throw new RequestRefusedError(
+      `${String(model.path)}: not the path of the ${typeName} node this model was read as (the model was built, copied or its path changed after the read); read the node again instead of building the model`,
+    );
+  }
 }
 
 const LIMIT = /^(?:(string|bytes)\((\d+)(?:,[^)]*)?\)|decimal\((\d+),(\d+)\)|(u?)int(\d+))$/;

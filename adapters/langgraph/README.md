@@ -49,6 +49,14 @@ Both languages write the same documents:
 | `parts/<thread>/<ns>` | `["c" \| "m" \| "b" \| "w", ..., i]` | piece `i` of a value too large for one document |
 | `claims/<thread>/<ns>` | parent checkpoint id | its one child (`singleWriter`) |
 
+**Channel versions.** Values are stored per thread under `[channel, version]` and every branch of a thread
+shares them, so a fork from an older checkpoint (`updateState`) must not produce the version numbers of the
+original branch's later steps. `getNextVersion` gives a string, the integer part plus one and a random
+fraction (as the Python package does: `000...0004.0.5488135039273248`), so each fork has versions of its own.
+A thread written by an earlier release has integer versions and goes on with integers (strings and integers
+do not compare with each other in LangGraph), so such a thread has no fork protection; start a new thread to get
+it. A reader accepts both.
+
 `<ns>` is `-` for the root graph and `~name` otherwise. A key that is a list is its JSON text as Python's
 `json.dumps` writes it. A value is `{t, d}` (the serde's type and its bytes in base64), or `{t, n, pk}` when the
 base64 text is longer than 256 KiB. The store keeps an item as the document `key` under `root + namespace`.

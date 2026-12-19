@@ -108,6 +108,25 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     this.singleWriter = o.singleWriter ?? false;
   }
 
+  /**
+   * The next channel version: the integer part of `current` plus one, then a random fraction, as strings that
+   * sort as numbers (32 digits, ".", 16 digits: the format of the Python package's `get_next_version`).
+   * Channel values are stored per thread under [channel, version] and every branch of the thread shares them:
+   * with plain `current + 1`, a fork from an older checkpoint (`updateState`) would produce the version
+   * numbers of the original branch's later steps and overwrite its values (OliviaDB/oliviadb#545). The
+   * random fraction makes the forks' versions their own. A thread whose versions are integers (written by
+   * an earlier release) goes on with integers: strings and integers do not compare with each other
+   * (`compareChannelVersions` of LangGraph), so a thread must not mix them; such a thread has no fork
+   * protection. A new thread, and every thread of the Python package, uses strings.
+   */
+  override getNextVersion(current: number | undefined): number {
+    if (typeof current === "number") return current + 1;
+    const whole = current === undefined ? 0 : Number.parseInt(String(current).split(".")[0], 10);
+    if (!Number.isSafeInteger(whole)) throw new Error(`channel version ${JSON.stringify(current)} is not a version`);
+    // LangGraph.js types versions as numbers by default; the strings are what its own PostgresSaver stores too.
+    return `${String(whole + 1).padStart(32, "0")}.${Math.random().toFixed(16)}` as unknown as number;
+  }
+
   private p(kind: string, ...rest: string[]): string[] {
     return [...this.root, kind, ...rest];
   }

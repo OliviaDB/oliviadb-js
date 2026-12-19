@@ -306,3 +306,48 @@ test(
     await deleteChat(c, id, root);
   },
 );
+
+// OliviaDB/oliviadb#540: a save whose head write is held until another save has finished (and swept).
+for (const mode of ["skew", "slow"] as const) {
+  test(
+    `chat persistence: a save in progress is not lost to another save's sweep (${mode}, OliviaDB/oliviadb#540)`,
+    {
+      skip,
+    },
+    async () => {
+      const root = ["ai-sdk-test", randomUUID()];
+      const a = client();
+      const b = client();
+      const big = Array.from({ length: 8 }, (_, i) => ({
+        id: `m${i}`,
+        role: "user",
+        parts: [{ type: "text", text: String(i).repeat(100_000) }],
+      }));
+      let release!: () => void;
+      const gate = new Promise<void>((r) => (release = r));
+      let piecesWritten!: () => void;
+      const written = new Promise<void>((r) => (piecesWritten = r));
+      const put = a.statePut.bind(a);
+      a.statePut = async (args) => {
+        if (args.namespace.length === root.length && (args.value as { gen?: string })?.gen) {
+          piecesWritten();
+          await gate; // hold A's head write
+        }
+        return put(args);
+      };
+      const realNow = Date.now;
+      if (mode === "skew") Date.now = () => realNow() - 120_000; // A's clock is two minutes behind
+      const saving = saveChat(a, "c", big, root);
+      await written;
+      Date.now = realNow;
+      if (mode === "slow") await new Promise((r) => setTimeout(r, 1500));
+      await saveChat(b, "c", [{ id: "x", role: "user", parts: [{ type: "text", text: "small" }] }], root, {
+        sweepGraceMs: mode === "slow" ? 1000 : undefined,
+      });
+      release();
+      await saving;
+      assert.deepEqual(await loadChat(b, "c", root), big); // the chat A saved last loads whole
+      await deleteChat(b, "c", root);
+    },
+  );
+}

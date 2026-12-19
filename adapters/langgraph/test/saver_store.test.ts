@@ -4,6 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { Annotation, END, MemorySaver, START, StateGraph } from "@langchain/langgraph";
 import { OliviaDbClient } from "@olivia-db/client";
 import { ConcurrentRunError, OliviaDBSaver, OliviaDBStore } from "../src/index.ts";
 
@@ -125,4 +126,46 @@ test("defaultTtl: an item put with the store's TTL expires", { skip }, async () 
   await new Promise((r) => setTimeout(r, 1500));
   assert.equal(await st.get(["t"], "gone"), null);
   assert.notEqual(await keep.get(["t"], "kept"), null);
+});
+
+test("getNextVersion: strings that sort as numbers and differ between forks; integers stay integers (OliviaDB/oliviadb#545)", () => {
+  const s = new OliviaDBSaver(client(), { root: ["lgjs", "unused"] });
+  const a = s.getNextVersion(undefined) as unknown as string;
+  const b = s.getNextVersion(a as unknown as number) as unknown as string;
+  const b2 = s.getNextVersion(a as unknown as number) as unknown as string;
+  assert.match(a, /^0{31}1\.0\.\d{16}$/);
+  assert.match(b, /^0{31}2\./);
+  assert.notEqual(b, b2, "two forks from the same version get their own");
+  assert.ok(a < b && b < (s.getNextVersion(b as unknown as number) as unknown as string));
+  assert.equal(s.getNextVersion(3), 4, "a thread of integer versions goes on with integers");
+});
+
+// OliviaDB/oliviadb#545. Expected values: MemorySaver of LangGraph.js, which keeps every checkpoint as it was
+// written, so the original branch's last checkpoint reads as before the fork.
+test("a fork from an older checkpoint leaves the original branch's values alone", { skip }, async () => {
+  const S = Annotation.Root({
+    said: Annotation<string[]>({ reducer: (a, b) => a.concat(b), default: () => [] }),
+  });
+  const root = ["lgjs", randomUUID()];
+  for (const cp of [new MemorySaver(), new OliviaDBSaver(client(), { root })]) {
+    const app = new StateGraph(S)
+      .addNode("a", () => ({ said: ["a"] }))
+      .addNode("b", () => ({ said: ["b"] }))
+      .addEdge(START, "a")
+      .addEdge("a", "b")
+      .addEdge("b", END)
+      .compile({ checkpointer: cp });
+    const cfg = { configurable: { thread_id: "t" } };
+    await app.invoke({ said: ["q"] }, cfg);
+    const latest = (await cp.getTuple(cfg))!;
+    assert.deepEqual(latest.checkpoint.channel_values["said"], ["q", "a", "b"]);
+    const hist = [];
+    for await (const st of app.getStateHistory(cfg)) hist.push(st);
+    const atA = hist.find((st) => st.next[0] === "a")!;
+    await app.invoke(null, await app.updateState(atA.config, { said: ["FORK"] }));
+    const again = (await cp.getTuple(latest.config))!;
+    assert.deepEqual(again.checkpoint.channel_values["said"], ["q", "a", "b"], cp.constructor.name);
+    assert.deepEqual(again.checkpoint.channel_versions, latest.checkpoint.channel_versions);
+  }
+  await client().stateDelete(root, undefined, true);
 });

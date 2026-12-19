@@ -37,11 +37,12 @@
     "test:validation": "vitest run test/validation.spec.ts"
   },
   "dependencies": {
-    "@olivia-db/client": "0.6.0",
+    "@langchain/core": "1.5.6",
     "@langchain/langgraph-checkpoint": "1.2.3",
-    "@langchain/core": "1.5.6"
+    "@olivia-db/client": "0.6.0"
   },
   "devDependencies": {
+    "@langchain/langgraph": "^1.8.1",
     "@langchain/langgraph-checkpoint-validation": "1.2.1"
   }
 }

@@ -7,6 +7,7 @@
   <a href="https://github.com/OliviaDB/oliviadb-js/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/OliviaDB/oliviadb-js/actions/workflows/ci.yml/badge.svg"></a>
   <a href="https://github.com/OliviaDB/oliviadb-js/releases"><img alt="Release" src="https://img.shields.io/github/v/release/OliviaDB/oliviadb-js?include_prereleases&sort=semver"></a>
   <a href="LICENSE"><img alt="Licence: Apache-2.0" src="https://img.shields.io/badge/licence-Apache--2.0-blue"></a>
+  <a href="https://api.reuse.software/info/github.com/OliviaDB/oliviadb-js"><img alt="REUSE status" src="https://api.reuse.software/badge/github.com/OliviaDB/oliviadb-js"></a>
   <a href="https://docs.olivia-db.com/"><img alt="Docs" src="https://img.shields.io/badge/docs-docs.olivia--db.com-informational"></a>
   <img alt="Node 22.18+" src="https://img.shields.io/badge/node-22.18%2B-orange">
 </p>
@@ -27,7 +28,7 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.0
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.1
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
@@ -149,13 +150,13 @@ container (the `docker` command, no other package), a client of each protocol pe
 import { OliviaDbContainer } from "@olivia-db/client/testing";
 
 // 1. A container: data survives restartWith(...), for tests of a schema's evolution.
-const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.0", { schema: "ledger.olv" });
+const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.1", { schema: "ledger.olv" });
 db.addKey("teller");
 await db.start();
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restartWith is refused.
-const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.0", { schema: "ledger.olv", ephemeral: true });
+const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.1", { schema: "ledger.olv", ephemeral: true });
 ```
 
 Host ports are random (20000-29999) and the Docker container has no name unless you give them: `ports: { http: 21100,

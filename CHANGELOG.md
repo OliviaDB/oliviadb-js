@@ -8,6 +8,12 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.1] - 2026-12-20
+
+### Changed
+
+- The repository is REUSE 3.3 compliant (`REUSE.toml`, `LICENSES/`, a `reuse lint` step in `check.sh` and CI) and has a REUSE badge.
+
 ### Fixed
 
 - The test server helper `tools/spawn-server.py` wrote `instance.json` in place, so a test that read it under load could see half of it; it is now written to a temporary file and renamed (a test in `tools/test_spawn_server.py` stops the writer half way and looks at the file).

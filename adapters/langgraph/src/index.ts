@@ -19,7 +19,8 @@
  *
  * Values are read with the serde of this side: a Python checkpointer that wants JavaScript to read
  * its data uses a serde that writes the type "json" (`JsonSerde` of oliviadb_langgraph); this package
- * reads what JsonPlusSerializer of LangGraph.js reads: "json", "bytes", "null".
+ * reads what JsonPlusSerializer of LangGraph.js reads ("json", "bytes") and the type "null" ({@link readsPythonData};
+ * a message names the cause of "msgpack", which this package cannot read).
  */
 import { OliviaDbClient, OliviaDbError, type StateItem } from "@olivia-db/client";
 import {
@@ -82,9 +83,40 @@ export class ConcurrentRunError extends Error {
   override readonly name = "ConcurrentRunError";
 }
 
+/**
+ * A fork (a put whose parent is not the thread's newest checkpoint) of a thread whose channel versions are
+ * integers, as written by 0.6.0 or earlier: the fork's versions repeat those of the original branch's later
+ * steps and would overwrite its values (OliviaDB/oliviadb#545). Start a new thread to fork.
+ */
+export class LegacyThreadForkError extends Error {
+  override readonly name = "LegacyThreadForkError";
+}
+
 type Stored = { t: string; d: string } | { t: string; n: number; pk: (string | number)[] } | { empty: true };
 
 const b64 = (b: Uint8Array) => Buffer.from(b).toString("base64");
+
+/**
+ * The serde with the two things of a thread written by LangGraph for Python that `JsonPlusSerializer` of
+ * checkpoint 1.2.3 does not do (OliviaDB/oliviadb#546): it reads the type "null" (Python's default serde writes
+ * `None` so; `JsonSerde` of oliviadb_langgraph writes "json" instead), and it names the cause of the type
+ * "msgpack", which only Python's default serde writes. Writes are the inner serde's.
+ */
+export function readsPythonData(inner: SerializerProtocol): SerializerProtocol {
+  return {
+    dumpsTyped: (v) => inner.dumpsTyped(v),
+    loadsTyped: (t, d) => {
+      if (t === "null") return Promise.resolve(null) as never;
+      if (t === "msgpack") {
+        throw new Error(
+          "Unknown serialization type: msgpack. This value was written by LangGraph for Python with its default " +
+            "serde; give that saver `serde=JsonSerde()` (oliviadb_langgraph) so that JavaScript can read the thread",
+        );
+      }
+      return inner.loadsTyped(t, d);
+    },
+  };
+}
 
 export interface SaverOptions {
   root?: string[];
@@ -103,6 +135,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
 
   constructor(client: OliviaDbClient, o: SaverOptions = {}) {
     super(o.serde);
+    this.serde = readsPythonData(this.serde);
     this.client = client;
     this.root = o.root ?? ["langgraph", "default"];
     this.singleWriter = o.singleWriter ?? false;
@@ -222,8 +255,10 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
   }
 
   async getTuple(config: RunnableConfig): Promise<CheckpointTuple | undefined> {
-    const thread = config.configurable?.thread_id as string;
-    if (typeof thread === "string") checkKey("thread_id", thread); // refused as a write is, not "not found"
+    const thread = config.configurable?.thread_id as string | undefined | null;
+    // No thread id: no checkpoint, and no request (a null in a namespace is refused by the server).
+    if (typeof thread !== "string") return undefined;
+    checkKey("thread_id", thread); // refused as a write is, not "not found"
     const ns = (config.configurable?.checkpoint_ns as string | undefined) ?? "";
     const cid = getCheckpointId(config);
     if (cid) {
@@ -304,6 +339,17 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     const thread = required(config, "thread_id");
     const ns = (config.configurable?.checkpoint_ns as string | undefined) ?? "";
     const parent = (config.configurable?.checkpoint_id as string | undefined) ?? null;
+    if (parent !== null && Object.values(newVersions).some((v) => typeof v === "number")) {
+      // Integer versions: a thread written by 0.6.0 or earlier. Its next version is the integer after the
+      // current one, so a fork would write the blobs the original branch's later steps own: refused, not
+      // silently overwritten (#545). A retry of the newest checkpoint itself is not a fork.
+      const last = await this.client.stateList(this.p("ckpt", thread, enc(ns)), { limit: 1, reverse: true });
+      if (last.length > 0 && last[0].key !== parent && last[0].key !== checkpoint.id) {
+        throw new LegacyThreadForkError(
+          `thread ${JSON.stringify(thread)} was written by 0.6.0 or earlier (integer channel versions): a fork from checkpoint ${JSON.stringify(parent)} would overwrite the values of the original branch; start a new thread to fork`,
+        );
+      }
+    }
     if (this.singleWriter) await this.claim(thread, ns, parent, checkpoint.id);
     for (const [ch, ver] of Object.entries(newVersions)) {
       const v: Stored =

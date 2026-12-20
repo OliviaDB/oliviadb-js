@@ -4,7 +4,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbClient, OliviaDbError } from "@olivia-db/client";
-import { OliviaDBSaver, OliviaDBStore } from "../src/index.ts";
+import { LegacyThreadForkError, OliviaDBSaver, OliviaDBStore } from "../src/index.ts";
 
 type Doc = {
   namespace: string[];
@@ -227,4 +227,25 @@ test("@langchain/core and the checkpoint package are peer dependencies, not exac
     assert.equal(pkg.dependencies[name], undefined, `${name} must not be a runtime dependency`);
     assert.match(pkg.peerDependencies[name], /^>=\d+\.\d+\.\d+ <\d+$/);
   }
+});
+
+test("a fork of a thread with integer channel versions (0.6.0 or earlier) is refused, a continuation is not", async () => {
+  const f = fake(true);
+  const s = new OliviaDBSaver(f.client, { root: ["r"] });
+  const mk = (n: number) => ({
+    ...ck({ a: `v${n}` }, { a: String(n) }),
+    id: `00000000-0000-0000-0000-00000000000${n}`,
+  });
+  const int = (n: number) => ({ a: n }) as unknown as Record<string, string>;
+  const c1 = await s.put(cfg, mk(1), meta, int(1));
+  const c2 = await s.put(c1, mk(2), meta, int(2));
+  await s.put(c2, mk(3), meta, int(3));
+  // From the checkpoint before the newest one: a fork. It must not write the blob of version 3 again.
+  await assert.rejects(s.put(c1, mk(4), meta, int(3)), LegacyThreadForkError);
+  // The same checkpoint again (a retry) and a thread with string versions fork as before.
+  await s.put(c2, mk(3), meta, int(3));
+  const t2 = { configurable: { thread_id: "t2", checkpoint_ns: "" } };
+  const d1 = await s.put(t2, mk(1), meta, { a: "00000000000000000000000000000001.1" });
+  await s.put(d1, mk(2), meta, { a: "00000000000000000000000000000002.1" });
+  await s.put(d1, mk(5), meta, { a: "00000000000000000000000000000002.2" });
 });

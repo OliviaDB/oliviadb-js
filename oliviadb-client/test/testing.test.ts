@@ -5,7 +5,7 @@ import { test } from "node:test";
 import net from "node:net";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -324,6 +324,15 @@ test("the server configuration is ephemeral, has the digest of the key and the p
   const c = JSON.parse(cfg);
   assert.deepEqual([c.dir, c.ephemeral, c.api_keys[0].principal], [":memory:", true, "sdk-agent"]);
   assert.equal(JSON.parse(serverConfig(1, 2, "k")).api_keys[0].principal, "tester");
+  // 0.6 names (core docs/identity-access.md): key scopes read, write, admin; `profiles` and `memory` are deprecated.
+  const key = JSON.parse(serverConfig(1, 2, "k")).api_keys[0];
+  assert.deepEqual(key.scopes, ["read", "write"]);
+  assert.equal(key.profiles, undefined);
+  assert.deepEqual(JSON.parse(serverConfig(1, 2, "k", { scopes: ["read"] })).api_keys[0].scopes, ["read"]);
+  assert.deepEqual(JSON.parse(serverConfig(1, 2, "k", { profiles: ["read", "admin"] })).api_keys[0].scopes, [
+    "read",
+    "admin",
+  ]);
 });
 
 test(
@@ -399,4 +408,40 @@ test("sendBatch: a 413 txn-too-large is halved down to the bound", async () => {
     true,
   );
   assert.equal(plain.length, 1);
+});
+
+test("the readiness wait is an option: a binary that never listens fails after it, naming it", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "olv-stub-"));
+  const stub = join(dir, "server.sh");
+  writeFileSync(stub, "#!/bin/sh\nsleep 5\n", { mode: 0o755 });
+  const t0 = Date.now();
+  try {
+    await assert.rejects(
+      OliviaDbServer.start({
+        binary: stub,
+        name: "olv-ready",
+        readyTimeoutMs: 300,
+        portRange: { from: 40100, to: 40200 },
+      }),
+      /not listening after 0\.3 s/,
+    );
+    assert.ok(Date.now() - t0 < 4000);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("a container key is written with scopes", () => {
+  const db = new OliviaDbContainer("img");
+  db.addKey("a");
+  db.addKey("b", { scopes: ["read", "write", "admin"] });
+  const keys = JSON.parse(db.config()).api_keys;
+  assert.deepEqual(
+    keys.map((k: { scopes: string[] }) => k.scopes),
+    [
+      ["read", "write"],
+      ["read", "write", "admin"],
+    ],
+  );
+  assert.equal(keys[0].profiles, undefined);
 });

@@ -91,7 +91,8 @@ export interface RecallArgs {
   /** Favours the recent episodes of this thread; the others stay candidates unless `thread_only`. */
   thread?: string;
   /** Only the episodes of `thread` can enter the pack (the server refuses it without a `thread`).
-   * Facts and digests carry no thread and are left out. A server older than 0.6.0 ignores it. */
+   * Facts and digests carry no thread and are left out. A server older than 0.6.0 refuses it
+   * (412, `unknown argument thread_only`). */
   thread_only?: boolean;
   valid_at?: U64;
   known_at?: U64;
@@ -117,8 +118,9 @@ export interface StateItem {
   namespace: string[];
   key: string;
   value: unknown;
-  /** The document's counter (`version` before 0.6.0, still given beside it). */
-  revision: number;
+  /** The document's counter (`version` before 0.6.0, still given beside it). Absent in the answers of a
+   * server older than 0.6.0, which have `version` only. */
+  revision?: number;
   /** Deprecated name of `revision`. */
   version: number;
   created_ms: number;
@@ -1096,6 +1098,19 @@ export class OliviaDbClient {
       expected_version === undefined ? rest : { ...rest, expected_revision: expected_version },
     );
   }
+  /**
+   * Write up to 1000 documents of one namespace in one transaction: all are stored or none (a server of
+   * 0.6.4 or later; an earlier one answers 422 `unknown argument`). An item without `key` is appended
+   * under a fresh increasing key, as `stateAppend` does. The answer has one `{key, version}` per item,
+   * in the order given.
+   */
+  async statePutMany(a: {
+    namespace: string[];
+    items: Array<{ key?: string; value: unknown; ttl_ms?: number; index?: string[] | false; vector?: number[] }>;
+    visibility?: "private" | "tenant";
+  }): Promise<Array<{ key: string; version: number }>> {
+    return (await this.json<{ items: Array<{ key: string; version: number }> }>("POST", "/v1/state/put", a)).items;
+  }
   /** Change one document atomically (an optimistic transaction on the server): inc, set, remove, merge. */
   stateUpdate(a: {
     namespace: string[];
@@ -1150,6 +1165,24 @@ export class OliviaDbClient {
     return (
       await this.json<{ deleted: number }>("POST", "/v1/state/delete", { namespace, key, prefix: prefix || undefined })
     ).deleted;
+  }
+  /**
+   * Delete every document of this namespace and of no other (`stateDelete(..., true)` also deletes the
+   * namespaces below it). One request and all or nothing on a 0.6.4 server (`state_delete` with `all`);
+   * resolves to how many were deleted. A server that refuses the argument (422, `unknown argument`)
+   * gets one request per document instead, which is not atomic.
+   */
+  async stateClear(namespace: string[]): Promise<number> {
+    try {
+      return (await this.json<{ deleted: number }>("POST", "/v1/state/delete", { namespace, all: true })).deleted;
+    } catch (e) {
+      if (!(e instanceof OliviaDbError && e.status === 422 && e.detail.includes("unknown argument"))) throw e;
+    }
+    const keys: string[] = [];
+    for await (const i of this.iterStateList(namespace)) keys.push(i.key);
+    let n = 0;
+    for (const k of keys) n += await this.stateDelete(namespace, k);
+    return n;
   }
   /** One page of a namespace's documents; `after` is the previous page's `next` (or a key). */
   async stateList(

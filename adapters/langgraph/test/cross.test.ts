@@ -8,6 +8,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { Annotation, Command, END, START, StateGraph } from "@langchain/langgraph";
 import { OliviaDbClient } from "@olivia-db/client";
 import { OliviaDBSaver, OliviaDBStore, keyText } from "../src/index.ts";
 
@@ -90,4 +91,43 @@ test("JavaScript writes, Python reads", { skip }, async () => {
   const store = new OliviaDBStore(client(), { root: ["xlang-store", root] });
   await store.put(["users", "é"], "k2", { text: "written by javascript", n: 2 });
   assert.equal(python("read", root).trim(), "ok read");
+});
+
+// A thread of a real LangGraph graph (OliviaDB/oliviadb#546): Python (JsonSerde) runs it and stops; LangGraph.js
+// goes on from there.
+const graph = (root: string, node: () => unknown) => {
+  const State = Annotation.Root({ said: Annotation<string[]>({ reducer: (a, b) => a.concat(b), default: () => [] }) });
+  return new StateGraph(State)
+    .addNode("ask", node as never)
+    .addEdge(START, "ask")
+    .addEdge("ask", END)
+    .compile({ checkpointer: new OliviaDBSaver(client(), { root: ["xlang", root] }) });
+};
+const run = { configurable: { thread_id: "t-graph" } };
+
+test("a thread Python interrupted is resumed from LangGraph.js with Command({resume})", { skip }, async () => {
+  const root = randomUUID();
+  python("interrupt", root);
+  const { interrupt } = await import("@langchain/langgraph");
+  const app = graph(root, () => ({ said: [interrupt("approve?")] }));
+  const state = await app.getState(run);
+  assert.deepEqual(state.next, ["ask"]);
+  assert.deepEqual(state.values, { said: ["q"] });
+  assert.deepEqual(await app.invoke(new Command({ resume: "yes" }), run), { said: ["q", "yes"] });
+  assert.deepEqual((await app.getState(run)).next, []);
+});
+
+test("a failing node Python wrote is read from LangGraph.js", { skip }, async () => {
+  const root = randomUUID();
+  python("fail", root);
+  const app = graph(root, () => ({ said: ["retried"] }));
+  const state = await app.getState(run);
+  assert.deepEqual(state.next, ["ask"]);
+  assert.deepEqual(state.values, { said: ["q"] });
+  const saver = new OliviaDBSaver(client(), { root: ["xlang", root] });
+  const t = await saver.getTuple(run);
+  const err = t?.pendingWrites?.find((w) => w[1] === "__error__");
+  assert.deepEqual(err?.[2], { error: "ValueError", message: "tail" });
+  // The thread goes on: the node is run again, now that it does not fail.
+  assert.deepEqual(await app.invoke(null, run), { said: ["q", "retried"] });
 });

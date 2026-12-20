@@ -43,6 +43,36 @@ elif mode == "read":
     assert it.value == {"text": "written by javascript", "n": 2}, it
     assert [r.key for r in store.search(("users",), filter={"n": 2})] == ["k2"]
     assert store.list_namespaces(prefix=("users",)) == [("users", "é")]
+elif mode in ("interrupt", "fail"):
+    # A real LangGraph graph run by Python: `interrupt` stops after asking, `fail` stops at a node that raises.
+    # The JavaScript half builds the same graph and goes on (OliviaDB/oliviadb#546).
+    import operator
+    from typing import Annotated, TypedDict
+
+    from langgraph.graph import END, START, StateGraph
+    from langgraph.types import interrupt
+
+    class S(TypedDict, total=False):
+        said: Annotated[list[str], operator.add]
+
+    def boom(s):
+        raise ValueError("tail")
+
+    g = StateGraph(S)
+    g.add_node("ask", (lambda s: {"said": [interrupt("approve?")]}) if mode == "interrupt" else boom)
+    g.add_edge(START, "ask")
+    g.add_edge("ask", END)
+    app = g.compile(checkpointer=OliviaDBSaver(c, root=("xlang", root), serde=JsonSerde()))
+    run = {"configurable": {"thread_id": "t-graph"}}
+    if mode == "interrupt":
+        assert app.invoke({"said": ["q"]}, run)["__interrupt__"][0].value == "approve?"
+    else:
+        try:
+            app.invoke({"said": ["q"]}, run)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("the node did not raise")
 else:
     raise SystemExit(f"unknown mode {mode}")
 print("ok", mode)

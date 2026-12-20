@@ -3,7 +3,7 @@
  * An OliviaDB server in a Docker container for tests, with Node's own modules and the `docker`
  * command (no dependency). Import it from `@olivia-db/client/testing`.
  *
- *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.1", { schema: "ledger.olv" });
+ *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.4", { schema: "ledger.olv" });
  *     db.addKey("teller");
  *     db.addKey("support", { attrs: { branch: "B1" } });
  *     await db.start();
@@ -63,7 +63,7 @@ interface KeyEntry {
   tenant: string;
   principal: string;
   attrs: Record<string, string>;
-  profiles: string[];
+  scopes: string[];
   secret: string;
 }
 
@@ -223,14 +223,23 @@ export class OliviaDbContainer {
   }
 
   /** A random key for a principal; returns it. Keys are configuration: add them before `start()`. */
-  addKey(principal: string, o: { attrs?: Record<string, string>; tenant?: string; profiles?: string[] } = {}): string {
+  addKey(
+    principal: string,
+    o: { attrs?: Record<string, string>; tenant?: string; scopes?: string[]; profiles?: string[] } = {},
+  ): string {
     if (this.id !== undefined) throw new Error("addKey: the container is started; keys are configuration");
     const tenant = o.tenant ?? this.tenant;
     if (this.keys.some((k) => k.tenant === tenant && k.principal === principal))
       throw new Error(`key for ${tenant}/${principal} given twice`);
     const secret = "olv-test-" + randomBytes(18).toString("hex");
     this.jwtClaims(...Object.keys(o.attrs ?? {}));
-    this.keys.push({ tenant, principal, attrs: o.attrs ?? {}, profiles: o.profiles ?? ["read", "memory"], secret });
+    this.keys.push({
+      tenant,
+      principal,
+      attrs: o.attrs ?? {},
+      scopes: o.scopes ?? o.profiles ?? ["read", "write"],
+      secret,
+    });
     return secret;
   }
 
@@ -241,7 +250,7 @@ export class OliviaDbContainer {
   }
 
   /** Runs the server in its ephemeral mode for faster tests: the store is a temporary directory inside the
-   *  container, not synced to disk and thrown away when the server ends. Needs OliviaDB 0.5.0 or newer
+   *  container, not synced to disk and thrown away when the server ends. Needs OliviaDB 0.6.0 or newer
    *  (`start()` fails with the server's log otherwise). Data does not survive a restart, so `restartWith` is
    *  refused; use a normal container for tests of a schema's evolution. Give it before `start()`. */
   ephemeral(): this {
@@ -311,7 +320,7 @@ export class OliviaDbContainer {
         sha256: createHash("sha256").update(k.secret).digest("hex"),
         tenant: k.tenant,
         principal: k.principal,
-        profiles: k.profiles,
+        scopes: k.scopes,
         attrs: k.attrs,
       })),
     };
@@ -348,7 +357,7 @@ export class OliviaDbContainer {
       await this.wait();
       if (this.isEphemeral && !this.logs().includes("EPHEMERAL mode"))
         throw new Error(
-          `OliviaDbContainer ephemeral: the server did not start in its ephemeral mode (it needs OliviaDB 0.5.0 or newer):\n${this.logs()}`,
+          `OliviaDbContainer ephemeral: the server did not start in its ephemeral mode (it needs OliviaDB 0.6.0 or newer):\n${this.logs()}`,
         );
       this.dir = mkdtempSync(join(tmpdir(), "oliviadb-test-"));
       mkdirSync(this.dir, { recursive: true });
@@ -555,8 +564,12 @@ export interface ServerOptions {
   portRange?: { from: number; to: number };
   /** The principal of the key: for a typed schema, the service its profile is written for (default `tester`). */
   principal?: string;
-  /** The profiles of the key (default `read`, `memory`). */
+  /** The scopes of the key: `read`, `write`, `admin` (default `read`, `write`). */
+  scopes?: string[];
+  /** Deprecated name of `scopes` (0.5 and older servers); `scopes` wins when both are given. */
   profiles?: string[];
+  /** How long `start()` waits for both ports, in milliseconds (default 20000). */
+  readyTimeoutMs?: number;
 }
 
 /** The configuration `OliviaDbServer` writes: the ephemeral store, one key (as a digest) of one tenant. */
@@ -564,7 +577,7 @@ export function serverConfig(
   httpPort: number,
   nativePort: number,
   key: string,
-  options: Pick<ServerOptions, "principal" | "profiles"> & { schema?: boolean } = {},
+  options: Pick<ServerOptions, "principal" | "scopes" | "profiles"> & { schema?: boolean } = {},
 ): string {
   return JSON.stringify({
     listen: `127.0.0.1:${httpPort}`,
@@ -578,7 +591,7 @@ export function serverConfig(
         sha256: createHash("sha256").update(key).digest("hex"),
         tenant: "test",
         principal: options.principal ?? "tester",
-        profiles: options.profiles ?? ["read", "memory"],
+        scopes: options.scopes ?? options.profiles ?? ["read", "write"],
         attrs: {},
       },
     ],
@@ -689,7 +702,7 @@ export class OliviaDbServer {
           return "(no log)";
         }
       };
-      const end = Date.now() + 20000;
+      const end = Date.now() + (options.readyTimeoutMs ?? 20000);
       for (;;) {
         if (spawnError !== undefined) throw new Error(`OliviaDbServer: ${spawnError.message}`);
         if (proc.exitCode !== null)
@@ -697,11 +710,14 @@ export class OliviaDbServer {
         if ((await portOpen(http)) && (await portOpen(native))) {
           if (!logText().includes("EPHEMERAL mode"))
             throw new Error(
-              `OliviaDbServer: the server did not start in its ephemeral mode (it needs OliviaDB 0.5.0 or newer):\n${logText()}`,
+              `OliviaDbServer: the server did not start in its ephemeral mode (it needs OliviaDB 0.6.0 or newer):\n${logText()}`,
             );
           return new OliviaDbServer(proc, dir, http, native, key);
         }
-        if (Date.now() > end) throw new Error(`OliviaDbServer: not listening after 20 s:\n${logText()}`);
+        if (Date.now() > end)
+          throw new Error(
+            `OliviaDbServer: not listening after ${(options.readyTimeoutMs ?? 20000) / 1000} s:\n${logText()}`,
+          );
         await new Promise((r) => setTimeout(r, 20));
       }
     } catch (e) {

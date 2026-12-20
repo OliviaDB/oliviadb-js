@@ -19,6 +19,11 @@ loops = re.findall(r"for w in ([^;]+); do\n\s*npm publish", wf)
 if not loops:
     sys.exit("release.yml: no npm publish loop found")
 bad = 0
+# 0.6.1 published @olivia-db/embedded from a new checkout, without the native addons the build job
+# put into the tarball (OliviaDB/oliviadb#534): the publish job publishes the packed tarballs.
+if re.search(r"npm publish\s+--workspace", wf):
+    print("release.yml: npm publish --workspace packs a fresh checkout; publish the tarballs of dist/", file=sys.stderr)
+    bad = 1
 for loop in loops:
     missing = sorted(set(published) - set(loop.split()))
     if missing:

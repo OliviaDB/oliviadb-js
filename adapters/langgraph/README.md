@@ -58,8 +58,10 @@ shares them, so a fork from an older checkpoint (`updateState`) must not produce
 original branch's later steps. `getNextVersion` gives a string, the integer part plus one and a random
 fraction (as the Python package does: `000...0004.0.5488135039273248`), so each fork has versions of its own.
 A thread written by an earlier release has integer versions and goes on with integers (strings and integers
-do not compare with each other in LangGraph), so such a thread has no fork protection; start a new thread to get
-it. A reader accepts both.
+do not compare with each other in LangGraph), so such a thread cannot be forked: a `put` whose parent is not the
+thread's newest checkpoint (`updateState` from an older checkpoint) is refused with `LegacyThreadForkError`, because it
+would overwrite the values of the original branch; start a new thread to fork. The thread can still be read and continued
+(0.6.1 notes and the upgrade page of the server's documentation). A reader accepts both.
 
 `<ns>` is `-` for the root graph and `~name` otherwise. A key that is a list is its JSON text as Python's
 `json.dumps` writes it. A value is `{t, d}` (the serde's type and its bytes in base64), or `{t, n, pk}` when the
@@ -69,6 +71,16 @@ The value formats are the serde's: LangGraph.js writes and reads `json`; Python'
 `msgpack`, which this package does not read. For threads that both languages use, give the Python
 checkpointer `oliviadb_langgraph.JsonSerde`, which writes `json` (plain data only: LangGraph's message classes
 serialize differently in the two languages).
+
+A thread can be continued by the other language: versions are strings in both, and a thread with integer versions
+(written by 0.6.0 of this package) goes on with integers in Python and here. `JsonSerde` writes `None` as `json`
+(`null`), an `Interrupt` as LangChain's constructor envelope and a node's exception as plain data; this package also reads the type `null` that
+Python's default serde writes, and a value of type `msgpack` is refused with a message that names `JsonSerde`.
+
+Run in both directions against a 0.6.4 server (`test/cross.test.ts`): a thread that Python interrupted is resumed here with
+`Command({ resume })`, and a thread whose node failed in Python shows `next` and the `__error__` write here and goes on.
+One limit that is LangGraph's, not the saver's: the two libraries derive task ids differently, so a task of a Python
+thread has an empty `interrupts` list in `getState` here (the interrupt is in the saved writes, and the resume works).
 
 Not in this package, as LangGraph.js's interfaces have no counterpart: transcripts, `delete_for_runs`, `prune`,
 `copy_thread`, a TTL per put, and the client-side embedding function of the Python store (the server's own search ranks a

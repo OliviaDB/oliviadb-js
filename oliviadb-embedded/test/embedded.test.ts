@@ -152,15 +152,26 @@ test("open removes the stores of processes that are gone, once they are idle, an
   const tag = process.pid + "0";
   const idleDead = make(`oliviadb-embedded-${dead}-${tag}`, 3600_000);
   const recentDead = make(`oliviadb-embedded-${dead}-${tag}1`, 1000);
-  const idleLive = make(`oliviadb-embedded-${process.pid}-${tag}2`, 3600_000);
   const other = make(`oliviadb-embedded-lib-${tag}`, 3600_000);
+  // A store in use is one whose owner lock its process holds (the core library's sweep, OliviaDB/oliviadb#622):
+  // a real open store, not written for an hour, must survive the next open.
+  const mine = `oliviadb-embedded-${process.pid}-`;
+  const before = new Set(readdirSync(tmpdir()).filter((n) => n.startsWith(mine)));
+  const held = Embedded.open(SCHEMA);
+  const heldDir = readdirSync(tmpdir())
+    .filter((n) => n.startsWith(mine) && !before.has(n))
+    .map((n) => join(tmpdir(), n));
+  assert.equal(heldDir.length, 1, "the open store has one directory");
+  const old = new Date(Date.now() - 3600_000);
+  utimesSync(heldDir[0], old, old);
   try {
     Embedded.open(SCHEMA).close();
     assert.equal(existsSync(idleDead), false, "a gone process's idle store is removed");
     assert.equal(existsSync(recentDead), true, "a recent one may be in use from another PID namespace");
-    assert.equal(existsSync(idleLive), true, "a running process's store stays");
+    assert.equal(existsSync(heldDir[0]), true, "a running process's store stays");
     assert.equal(existsSync(other), true, "what is not a store stays");
   } finally {
-    for (const d of [idleDead, recentDead, idleLive, other]) rmSync(d, { recursive: true, force: true });
+    held.close();
+    for (const d of [idleDead, recentDead, other]) rmSync(d, { recursive: true, force: true });
   }
 });

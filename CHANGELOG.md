@@ -8,6 +8,19 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-21
+
+0.6.4 is the release of 0.6.2, 0.6.3 and 0.6.4 together: their changes are listed below.
+
+### Fixed
+
+- The release workflow publishes the tarballs the build job packed (with the four native addons of `@olivia-db/embedded`) instead of packing a fresh checkout, and checks after the publish that each package's npm integrity equals its release tarball's; `tools/check_publish_list.py` refuses `npm publish --workspace`. 0.6.1 had put `@olivia-db/embedded` on npm without its addons. Refs OliviaDB/oliviadb#534
+- `@olivia-db/langgraph`: a fork of a thread written by 0.6.0 or earlier (integer channel versions) is refused with `LegacyThreadForkError` instead of silently overwriting the original branch's channel values; continuing and reading such a thread work as before. Test: `test/requests.test.ts`. Refs OliviaDB/oliviadb#545
+
+### Added
+
+- `OliviaDbClient.stateClear(namespace)` (OliviaDB/oliviadb#538): deletes exactly one namespace (not the ones below it) in one request and all or nothing on a 0.6.2 server (`state_delete` with `all`), as `state_clear` of the Python client; a server that answers 422 `unknown argument` gets the per-document delete. Test: `oliviadb-client/test/state-clear.test.ts`.
+- `OliviaDbClient.statePutMany({namespace, items})` (OliviaDB/oliviadb#550): up to 1,000 documents of one namespace in one `state_put` with `items`, one transaction on a 0.6.2 server (all stored or none; an item without `key` is appended under a fresh increasing key); a server of an earlier release answers 422 `unknown argument`. Test: `oliviadb-client/test/state-put-many.test.ts`.
 ## [0.6.1] - 2026-12-20
 
 ### Changed
@@ -16,6 +29,10 @@ server releases).
 
 ### Fixed
 
+- `RecallArgs.thread_only` says what a server older than 0.6.0 does (it refuses the argument with 412, it does not ignore it), and `StateItem.revision` is optional: the answers of such a server have `version` only. Refs OliviaDB/oliviadb#609
+- `@olivia-db/langgraph`: the cross-language run of OliviaDB/oliviadb#546 in the direction not yet run (a thread Python interrupted resumes with `Command({ resume })`; a failing node written by Python is read and retried) is a test (`test/cross.test.ts`, `test/py_side.py`) and is green with no adapter change. Documented limit: `getState().tasks[].interrupts` of a Python-written thread is empty (task ids differ between LangGraph and LangGraph.js). Refs OliviaDB/oliviadb#546
+- `@olivia-db/langgraph`: the saver's serde reads the type `null` that LangGraph for Python writes for `None` (`JsonPlusSerializer` of checkpoint 1.2.3 threw `Unknown serialization type: null`, so a thread with a fan-out written with Python's default serde or an older `JsonSerde` could not be read), and a value of type `msgpack` is refused with a message that names `JsonSerde`; the source comment said the package read `null` and it did not. Test: `adapters/langgraph/test/python_data.test.ts` (fails on the old code). Not done here: the cross-language run of the issue was not repeated against a server. Refs OliviaDB/oliviadb#546
+- `@olivia-db/client/testing`: the keys of `OliviaDbServer`, `serverConfig` and `OliviaDbContainer.addKey` are written with the 0.6 member `scopes` and default to `["read", "write"]` (they were `profiles: ["read", "memory"]`, the deprecated names); the option `scopes` is new and `profiles` stays as its deprecated alias. `OliviaDbServer.start({ readyTimeoutMs })` (default 20000, was fixed) sets how long it waits for the ports. The ephemeral server and container now say they need OliviaDB 0.6.0. Refs OliviaDB/oliviadb#571
 - The test server helper `tools/spawn-server.py` wrote `instance.json` in place, so a test that read it under load could see half of it; it is now written to a temporary file and renamed (a test in `tools/test_spawn_server.py` stops the writer half way and looks at the file).
 - `@olivia-db/embedded`: a store that is not closed (a test that failed before its cleanup, a forgotten `close()`) is closed by an exit handler when the process ends normally, so its directory (8 MB or more) does not stay in `os.tmpdir()`. `removeStaleStores()` is exported. The library's own store directory (`oliviadb-embedded-<pid>-<n>`) is made by the core's C library; a process that is killed (`kill -9`, a CI timeout) cannot clean up after itself, so `open` also removes the store directories of processes that no longer run once they have not been written for ten minutes (the age keeps a store of a process in another PID namespace, in a container that shares the temporary directory, that is in use). The C library itself (a store made through the C ABI) is unchanged: a core change is needed for it to remove its directory on its own. Refs OliviaDB/oliviadb#622
 - `@olivia-db/langgraph`: `list()` with an empty thread id or one holding NUL or U+0001 is refused before any request (it sent a namespaces request and returned nothing, while `getTuple` and `put` refused it), and so is `deleteThread` with such an id; `OliviaDBStore.search` with a `limit` over 1000 (the server answered 422) follows the server's cursors, as the Python package does, so any `offset` and `limit` work; `@langchain/core` and `@langchain/langgraph-checkpoint` are peer dependencies (`>=1.5.5 <2`, `>=1.2.3 <2`) instead of exact runtime dependencies, so an application on another 1.x release no longer gets a second copy of `@langchain/core`: install them beside the package (the README's install line already names both). Refs OliviaDB/oliviadb#551

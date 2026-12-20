@@ -102,9 +102,30 @@ jobs:
             echo "npm $v is older than 11.5.1, which trusted publishing needs" >&2
             exit 1
           fi
+      # The tarballs the build job packed (with the four native addons of @olivia-db/embedded), the
+      # ones the GitHub Release carries: publishing a workspace from a new checkout would pack a
+      # package without the addons (0.6.1 shipped @olivia-db/embedded so, OliviaDB/oliviadb#534).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
       - name: Publish, the client first (the adapters depend on it)
         run: |
           npm ci --no-audit --no-fund
           for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph adapters/mastra; do
-            npm publish --workspace "$w" --access public --provenance
+            npm publish "$(sh tools/release_tarball.sh "$w")" --access public --provenance
+          done
+      - name: The npm packages are the release tarballs
+        run: |
+          for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph adapters/mastra; do
+            name=$(node -p "require('./$w/package.json').name")
+            tgz=$(sh tools/release_tarball.sh "$w")
+            want="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
+            v=$(node -p "require('./$w/package.json').version")
+            for _ in 1 2 3 4 5 6; do
+              got=$(npm view "$name@$v" dist.integrity 2>/dev/null || true)
+              [ -n "$got" ] && break
+              sleep 10
+            done
+            [ "$got" = "$want" ] || { echo "::error::$name@$v on npm is not the release tarball ($got, expected $want)"; exit 1; }
           done

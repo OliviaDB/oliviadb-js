@@ -41,5 +41,7 @@ for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph ad
   case " $files " in *" dist/index.js "*) ;; *) echo "package $w lacks dist/index.js"; exit 1 ;; esac
   echo "$w: $files"
 done
+step "release tarball path"
+sh tools/check_release_tarball.sh
 echo
 echo "check.sh: all checks passed"

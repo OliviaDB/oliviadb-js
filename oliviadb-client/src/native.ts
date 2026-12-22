@@ -1509,7 +1509,7 @@ export class NativeClient {
     const hello: number[] = [0, 1, 0, 1];
     putVarint(hello, 2);
     putLp(hello, enc.encode("client"));
-    putLp(hello, enc.encode("oliviadb-js 0.6.5"));
+    putLp(hello, enc.encode("oliviadb-js 0.6.6"));
     // STARTED, the acknowledgement of a change stream with its start position (OliviaDB/oliviadb#379).
     putLp(hello, enc.encode("change_started"));
     putLp(hello, enc.encode("1"));

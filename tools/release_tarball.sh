@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
 # The tarball `npm pack` made of the workspace $1 in dist/ (the release workflow's build job):
-# dist/olivia-db-embedded-0.6.4.tgz for oliviadb-embedded. Prints its path as ./dist/..., because npm reads dist/x.tgz as a GitHub
+# dist/olivia-db-embedded-0.6.5.tgz for oliviadb-embedded. Prints its path as ./dist/..., because npm reads dist/x.tgz as a GitHub
 # shorthand and fails on a git fetch (tools/check_release_tarball.sh).
 set -eu
 w=$1

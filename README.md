@@ -28,7 +28,7 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.6
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.7
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
@@ -150,13 +150,13 @@ container (the `docker` command, no other package), a client of each protocol pe
 import { OliviaDbContainer } from "@olivia-db/client/testing";
 
 // 1. A container: data survives restartWith(...), for tests of a schema's evolution.
-const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.6", { schema: "ledger.olv" });
+const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.7", { schema: "ledger.olv" });
 db.addKey("teller");
 await db.start();
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restartWith is refused.
-const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.6", { schema: "ledger.olv", ephemeral: true });
+const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.7", { schema: "ledger.olv", ephemeral: true });
 ```
 
 Host ports are random (20000-29999) and the Docker container has no name unless you give them: `ports: { http: 21100,

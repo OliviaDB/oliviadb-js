@@ -118,3 +118,24 @@ test("a write whose results were left out says so", async () => {
   const { db: db2 } = fixture(["insert"]);
   assert.equal((await db2.put(coll, { id: "a", count: 3 })).resultsOmitted, false);
 });
+
+// spec schema.md 6.4: a repeat under an idempotency key after an erasure is a success without
+// values; operations and paths stay, and nothing is sent again.
+test("a replay after an erasure is a success without values", async () => {
+  let calls = 0;
+  const fetch: typeof globalThis.fetch = async () => {
+    calls += 1;
+    const body = {
+      version: 9,
+      results: [{ op: "insert", path: "Shelf/a" }],
+      replayed: true,
+      erased: true,
+      results_omitted: true,
+      request_compared: false,
+    };
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const db = new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
+  const w = await db.put(coll, { id: "a", count: 3 });
+  assert.deepEqual([w.version, w.resultsOmitted, w.ops, w.values, calls], [9n, true, ["insert"], [{}], 1]);
+});

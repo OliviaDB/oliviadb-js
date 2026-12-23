@@ -26,6 +26,7 @@ import type https from "node:https";
 import type { Readable as ReadableType } from "node:stream";
 import { builtin } from "./builtin.ts";
 import { trimEndChar } from "./text.ts";
+import { isRead } from "./routes.ts";
 
 export type Json = Record<string, unknown>;
 
@@ -342,6 +343,18 @@ export class ForbiddenError extends OliviaDbError {
 export class InvalidRequestError extends OliviaDbError {
   override readonly name: string = "InvalidRequestError";
 }
+/** A 503 of a node that does not serve at all (a standby, or one shutting down), not of one that is
+ *  busy. */
+function notServing(status: number, p: Json): boolean {
+  const type = (p as { type?: unknown }).type;
+  const kind = typeof type === "string" ? type.split("/").pop() : undefined;
+  return (
+    status === 503 &&
+    (p as { retryable?: unknown }).retryable === true &&
+    (kind === "unavailable" || kind === "shutting-down")
+  );
+}
+
 /** 429 or 503, or a request that never left (no connection): not done, sending it again is safe. */
 export class UnavailableError extends OliviaDbError {
   override readonly name: string = "UnavailableError";
@@ -393,7 +406,7 @@ function errorCode(err: unknown): unknown {
 
 /** A certificate the client does not trust (Node's TLS error codes): the TLS handshake failed, so no
  *  request reached the server, and sending it again cannot help (OliviaDB/oliviadb#400). */
-function isTlsFailure(err: unknown): boolean {
+export function isTlsFailure(err: unknown): boolean {
   const code = errorCode(err);
   return (
     typeof code === "string" &&
@@ -707,6 +720,13 @@ export function emit(hook: RequestHook | undefined, ev: RequestEvent): void {
   }
 }
 
+/** The problem of an `error` event, with which the server ends a stream (it shuts down, or the credential no
+ * longer authenticates); open the stream again after the last position when it is retryable. */
+function streamError(problem: Json): OliviaDbError {
+  const p = problem as { status?: unknown };
+  return OliviaDbError.of(typeof p.status === "number" ? p.status : 503, problem);
+}
+
 /** A fresh W3C `traceparent` (`00-<trace id>-<parent id>-<flags>`, W3C Trace Context 3.2): a random
  *  16-byte trace id and 8-byte parent id, never all zero. `sampled` sets the flag that asks the
  *  server to record the trace. */
@@ -735,6 +755,8 @@ export class OliviaDbClient {
   private readonly timeoutMs: number;
   private readonly agent?: https.Agent;
   private closed = false;
+  /** A `fetch` the caller gave keeps its own connections: the client sends nothing extra through it. */
+  private readonly ownFetch: boolean;
 
   constructor(o: ClientOptions) {
     if ((o.token === undefined) === (o.apiKey === undefined)) throw new Error("give either token or apiKey");
@@ -747,6 +769,7 @@ export class OliviaDbClient {
     this.onRequest = o.onRequest;
     this.onRetry = o.onRetry;
     this.timeoutMs = o.timeoutMs ?? 30_000;
+    this.ownFetch = o.fetch !== undefined;
     if (o.fetch !== undefined && (o.ca !== undefined || o.caFile !== undefined))
       throw new Error(
         "ca and caFile configure the client's own https agent: they cannot be combined with a custom fetch",
@@ -810,8 +833,8 @@ export class OliviaDbClient {
    * not done and goes again (at once to the node a 503 names as primary, else the next one, the
    * same node after Retry-After); a request that could not be sent (no connection) goes to the
    * next node; a request that was sent and got no answer (timeout, connection reset) goes again
-   * only when `resend` (a read, or a write that carries an idempotency key: `remember` with a
-   * step id); any other write ends as {@link OutcomeUnknownError}. Transport failures are
+   * only when `resend` (a read: a GET or a `POST` route that only reads; or a write that carries
+   * an idempotency key: `remember` with a step id); any other write ends as {@link OutcomeUnknownError}. Transport failures are
    * {@link OliviaDbError}s, not `TypeError`s.
    */
   private async send(
@@ -819,7 +842,7 @@ export class OliviaDbClient {
     path: string,
     body?: object,
     extra?: Record<string, string>,
-    resend = method === "GET",
+    resend = isRead(method, path),
     o?: RequestOptions,
   ): Promise<{ status: number; text: string }> {
     const tp = traceparentOf(this.traceparent);
@@ -856,7 +879,7 @@ export class OliviaDbClient {
     path: string,
     body?: object,
     extra?: Record<string, string>,
-    resend = method === "GET",
+    resend = isRead(method, path),
     o?: RequestOptions,
   ): Promise<{ status: number; text: string }> {
     if (this.closed) throw transportError("unavailable", "the client is closed", undefined);
@@ -877,11 +900,12 @@ export class OliviaDbClient {
       const h = this.headers(body ? { "content-type": "application/json", ...extra } : extra, tp);
       let r: Response;
       let text: string;
+      let f = this.f;
       try {
         const payload = body
           ? JSON.stringify(clean(body), (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v))
           : undefined;
-        const f = payload !== undefined && payload.length > EXPECT_CONTINUE_CHARS && this.fLarge ? this.fLarge : this.f;
+        if (payload !== undefined && payload.length > EXPECT_CONTINUE_CHARS && this.fLarge) f = this.fLarge;
         r = await f(this.base + path, { method, headers: h, body: payload, signal: attemptSignal() });
         text = await r.text();
       } catch (err) {
@@ -916,6 +940,7 @@ export class OliviaDbClient {
         p = { type: "about:blank", detail: text, retryable: false };
       }
       const e = OliviaDbError.of(r.status, p);
+      const leave = notServing(r.status, p) ? this.base : undefined;
       if (e.retryable && mayRetry) {
         attempt++;
         this.next(r.headers.get("oliviadb-primary"));
@@ -937,9 +962,27 @@ export class OliviaDbClient {
             : 0;
         this.retrying(method, path, attempt, e, waitMs);
         if (waitMs) await new Promise((res) => setTimeout(res, waitMs));
+        if (leave !== undefined) await this.drop(f, leave);
         continue;
       }
+      if (leave !== undefined) await this.drop(f, leave);
       throw e;
+    }
+  }
+
+  /** Ends a kept connection to a node that does not serve: behind one address for several nodes it
+   *  stays with the node that refused. `fetch` has no call for that, so a request that asks the
+   *  server to close takes the connection; the next try then opens a new one. */
+  private async drop(f: typeof fetch, base: string): Promise<void> {
+    if (this.ownFetch) return;
+    try {
+      const r = await f(base + "/healthz", {
+        headers: { connection: "close" },
+        signal: AbortSignal.timeout(2000),
+      });
+      await r.text();
+    } catch {
+      // the next try finds out for itself
     }
   }
 
@@ -1345,7 +1388,11 @@ export class OliviaDbClient {
       headers: this.headers({ accept: "text/event-stream" }, traceparentOf(this.traceparent)),
       signal: ac.signal,
     });
-    if (!r.ok || !r.body) throw OliviaDbError.of(r.status, (await r.json().catch(() => ({}))) as Json);
+    if (!r.ok || !r.body) {
+      const p = (await r.json().catch(() => ({}))) as Json;
+      if (notServing(r.status, p)) await this.drop(this.f, this.base);
+      throw OliviaDbError.of(r.status, p);
+    }
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     let buf = "";
     let pending: Promise<ReadableStreamReadResult<string>> | undefined;
@@ -1412,6 +1459,7 @@ export class OliviaDbClient {
         for (;;) {
           const e = await next();
           if (e === null || e === undefined) return;
+          if (e.event === "error") throw streamError(e.data);
           // A resumed stream says `started` again; the start is the first one's.
           if (e.event !== "started") yield e;
         }
@@ -1430,7 +1478,11 @@ export class OliviaDbClient {
       headers: this.headers(extra, traceparentOf(this.traceparent)),
       signal: o.signal,
     });
-    if (!r.ok || !r.body) throw OliviaDbError.of(r.status, (await r.json().catch(() => ({}))) as Json);
+    if (!r.ok || !r.body) {
+      const p = (await r.json().catch(() => ({}))) as Json;
+      if (notServing(r.status, p)) await this.drop(this.f, this.base);
+      throw OliviaDbError.of(r.status, p);
+    }
     const reader = r.body.pipeThrough(new TextDecoderStream()).getReader();
     let buf = "";
     try {
@@ -1443,12 +1495,17 @@ export class OliviaDbClient {
           const block = buf.slice(0, i);
           buf = buf.slice(i + 2);
           let eid = "";
+          let event = "message";
           const data: string[] = [];
           for (const line of block.split("\n")) {
             if (line.startsWith("id:")) eid = line.slice(3).trim();
+            else if (line.startsWith("event:")) event = line.slice(6).trim();
             else if (line.startsWith("data:")) data.push(line.slice(5).trim());
           }
-          if (data.length) yield { id: eid, data: JSON.parse(data.join("\n")) as Json };
+          if (!data.length) continue;
+          const parsed = JSON.parse(data.join("\n")) as Json;
+          if (event === "error") throw streamError(parsed);
+          yield { id: eid, data: parsed };
         }
       }
     } finally {

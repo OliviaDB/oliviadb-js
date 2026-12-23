@@ -10,7 +10,30 @@ on:
 permissions:
   contents: read
 jobs:
+  ci-green:
+    # A release is not built before the CI of the tagged commit is green (OliviaDB/oliviadb#970).
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+    steps:
+      - name: The ci run of this commit on main succeeded
+        if: ${{ github.event_name == 'push' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          for _ in $(seq 180); do
+            state=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --commit "$GITHUB_SHA" --event push \
+              --limit 1 --json status,conclusion --jq '.[0] | "\(.status) \(.conclusion)"')
+            case $state in
+              "completed success") exit 0 ;;
+              completed*) echo "::error::ci of $GITHUB_SHA: $state"; exit 1 ;;
+            esac
+            sleep 60
+          done
+          echo "::error::no finished ci run of $GITHUB_SHA on main after three hours"; exit 1
+
   build:
+    needs: ci-green
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -35,6 +58,7 @@ jobs:
           GH_TOKEN="$GH_TOKEN" tools/natives.sh "$v"
           n=$(find oliviadb-embedded/native -name embedded.node | wc -l)
           [ "$n" = 4 ] || { echo "::error::oliviadb-embedded carries $n addons, not 4"; exit 1; }
+          [ -s oliviadb-embedded/THIRD_PARTY.md ] || { echo "::error::oliviadb-embedded has no THIRD_PARTY.md for its addons"; exit 1; }
           mkdir -p dist
           npm pack --workspaces --pack-destination dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -122,8 +146,10 @@ jobs:
             tgz=$(sh tools/release_tarball.sh "$w")
             want="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"
             v=$(node -p "require('./$w/package.json').version")
-            for _ in 1 2 3 4 5 6; do
-              got=$(npm view "$name@$v" dist.integrity 2>/dev/null || true)
+            # The registry can take minutes to show a new version: up to 10 minutes. --prefer-online
+            # asks it again instead of answering from npm's cache.
+            for _ in $(seq 60); do
+              got=$(npm view --prefer-online "$name@$v" dist.integrity 2>/dev/null || true)
               [ -n "$got" ] && break
               sleep 10
             done

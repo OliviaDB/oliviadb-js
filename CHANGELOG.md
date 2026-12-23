@@ -8,6 +8,31 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.8] - 2026-12-23
+
+`@olivia-db/embedded` of this release carries the 0.6.8 core: what it refuses and
+does differently is in the [core's notes](https://github.com/OliviaDB/oliviadb/blob/v0.6.8/CHANGELOG.md) and
+[upgrade notes](https://docs.olivia-db.com/latest/upgrade-0.6/).
+
+### Fixed (high availability behind one address)
+
+- A request that a standby, or a node that is shutting down, refused (503) is sent again on a new
+  connection. Behind one address for both nodes of a pair (a Kubernetes Service, a TCP load
+  balancer) it was sent on the kept connection, which stays with the node that refused, until the
+  retries ran out. A client given a `fetch` of its own leaves the connections to it.
+
+### Fixed
+
+- A read sent as `POST` (recall, expand, the agent state reads, memory search, read and query, aggregate search, also
+  through `request()`) that got no answer threw `OutcomeUnknownError` ("may have been applied"). It is sent again
+  like a `GET`, to another node when there is one, else it is a retryable `UnavailableError`. Refs OliviaDB/oliviadb#969
+- Every package carries `LICENSE` and `NOTICE`, and `@olivia-db/embedded` carries `THIRD_PARTY.md`, the
+  crates linked into its addons with their licences. Refs OliviaDB/oliviadb#953
+- On a Node.js older than 22.18, `ca` and `caFile` say which version is needed, instead of saying
+  that Node.js is needed. Refs OliviaDB/oliviadb#955
+- The native client: an untrusted certificate is an `UnavailableError` with `retryable: false` that names `caFile` (it was retryable), and a failed `connectUnix` is an `UnavailableError` too. Refs OliviaDB/oliviadb#944
+- `changeStream` and `events` throw the server's `error` event (a drain at SIGTERM, a lost credential) as an `OliviaDbError`; before, it was handed out as an event, and the typed watch ended without an error. Refs OliviaDB/oliviadb#939
+
 ## [0.6.7] - 2026-12-22
 
 No functional change. Released with the 0.6.7 server, whose `oliviadb codegen` and documentation name client version

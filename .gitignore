@@ -3,3 +3,4 @@ dist/
 __pycache__/
 oliviadb-embedded/native/
 node_modules
+/oliviadb-embedded/THIRD_PARTY.md

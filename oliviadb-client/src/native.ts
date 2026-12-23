@@ -44,6 +44,7 @@ import {
   type RequestHook,
   type RequestOptions,
   type TraceparentSource,
+  isTlsFailure,
 } from "./index.ts";
 import { trimEndChar } from "./text.ts";
 import { readCaFile } from "./pem.ts";
@@ -1211,11 +1212,18 @@ async function within<T>(
   } catch (e) {
     if (e instanceof OliviaDbError || signal?.aborted) throw e;
     if (e instanceof UnavailableError) throw e;
-    throw new UnavailableError(503, {
-      type: "unavailable",
-      detail: `${what}: ${e instanceof Error ? e.message : String(e)}`,
-      retryable: true,
-    });
+    // A certificate the client does not trust will not be trusted the next time either.
+    const untrusted = isTlsFailure(e);
+    const detail = `${what}: ${e instanceof Error ? e.message : String(e)}`;
+    throw new UnavailableError(
+      503,
+      {
+        type: "unavailable",
+        detail: untrusted ? `${detail} (the server's certificate is not trusted: pass caFile)` : detail,
+        retryable: !untrusted,
+      },
+      { cause: e },
+    );
   } finally {
     clearTimeout(timer);
     if (onAbort) signal?.removeEventListener("abort", onAbort);
@@ -1474,7 +1482,7 @@ export class NativeClient {
     try {
       await new Promise<void>((res, rej) => {
         sock.once("secureConnect", () => res());
-        sock.once("error", (e: Error) => rej(new Error(`${host}:${port}: TLS handshake: ${e.message}`)));
+        sock.once("error", (e: Error) => rej(new Error(`${host}:${port}: TLS handshake: ${e.message}`, { cause: e })));
       });
     } catch (e) {
       sock.destroy();
@@ -1489,7 +1497,8 @@ export class NativeClient {
 
   /** Connects over a Unix socket. */
   static connectUnix(path: string, scheme: string, credential: string): Promise<NativeClient> {
-    return NativeClient.start(net.connect({ path }), "connect", scheme, credential);
+    const sock = net.connect({ path });
+    return within(CONNECT_TIMEOUT_MS, () => sock, path, NativeClient.start(sock, "connect", scheme, credential));
   }
 
   private static async start(
@@ -1509,7 +1518,7 @@ export class NativeClient {
     const hello: number[] = [0, 1, 0, 1];
     putVarint(hello, 2);
     putLp(hello, enc.encode("client"));
-    putLp(hello, enc.encode("oliviadb-js 0.6.7"));
+    putLp(hello, enc.encode("oliviadb-js 0.6.8"));
     // STARTED, the acknowledgement of a change stream with its start position (OliviaDB/oliviadb#379).
     putLp(hello, enc.encode("change_started"));
     putLp(hello, enc.encode("1"));

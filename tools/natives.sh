@@ -25,5 +25,7 @@ for pair in x86_64-unknown-linux-gnu:linux-x86_64 aarch64-unknown-linux-gnu:linu
   [ -f "$lib" ] || { echo "natives: $archive has no liboliviadb_embedded_node.$ext" >&2; exit 1; }
   mkdir -p "oliviadb-embedded/native/$plat"
   cp "$lib" "oliviadb-embedded/native/$plat/embedded.node"
+  # The notices of the crates linked into the addon go with it (OliviaDB/oliviadb#953).
+  cp "$work/oliviadb-$tag-$target/THIRD_PARTY.md" oliviadb-embedded/THIRD_PARTY.md
 done
 find oliviadb-embedded/native -type f

@@ -6,9 +6,16 @@
  * `caFile`, so a bundle for a browser or an edge runtime that gives neither never reaches them.
  */
 export function builtin<T>(name: string): T {
-  const p = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown } }).process;
+  const p = (globalThis as { process?: { getBuiltinModule?: (id: string) => unknown; versions?: { node?: string } } })
+    .process;
   const m = p?.getBuiltinModule?.(`node:${name}`);
-  if (m === undefined)
-    throw new Error(`node:${name} is not available here: \`ca\` and \`caFile\` need Node.js, Deno or Bun`);
+  if (m === undefined) {
+    const node = p?.versions?.node;
+    throw new Error(
+      node === undefined
+        ? `node:${name} is not available here: \`ca\` and \`caFile\` need Node.js, Deno or Bun`
+        : `\`ca\` and \`caFile\` need Node.js 22.18 or later, the minimum of this package (this is Node.js ${node})`,
+    );
+  }
   return m as T;
 }

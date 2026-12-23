@@ -8,11 +8,25 @@ server releases).
 
 ## [Unreleased]
 
+## [0.6.10] - 2026-12-24
+`oliviadb-embedded` of this release carries the 0.6.10 core: see the
+[release notes](https://docs.olivia-db.com/latest/release-notes/). No change in the client code.
+
+### Security
+
+The server and the embedded engine of 0.6.10 fix security problems; the advisories are on the
+[advisories page](https://github.com/OliviaDB/oliviadb/security/advisories). The client code has no security fix.
+
 ## [0.6.9] - 2026-12-23
 
 `@olivia-db/embedded` of this release carries the 0.6.9 core: what it refuses and
-does differently is in the [core's notes](https://github.com/OliviaDB/oliviadb/blob/v0.6.9/CHANGELOG.md) and
+does differently is in the [release notes](https://docs.olivia-db.com/latest/release-notes/) and
 [upgrade notes](https://docs.olivia-db.com/latest/upgrade-0.6/). No change in the client code.
+
+### Security
+
+The server and the embedded engine of 0.6.9 fix security problems; the advisories are on the
+[advisories page](https://github.com/OliviaDB/oliviadb/security/advisories). The client code has no security fix.
 
 ## [0.6.8] - 2026-12-23
 

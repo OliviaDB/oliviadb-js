@@ -1,6 +1,6 @@
 {
   "name": "@olivia-db/embedded",
-  "version": "0.6.12",
+  "version": "0.6.13",
   "description": "The OliviaDB aggregate engine in the Node.js process, for tests and tools (N-API addon)",
   "license": "Apache-2.0",
   "homepage": "https://olivia-db.com/",
@@ -40,6 +40,6 @@
     "test": "node --test --test-force-exit test/*.test.ts"
   },
   "dependencies": {
-    "@olivia-db/client": "0.6.12"
+    "@olivia-db/client": "0.6.13"
   }
 }

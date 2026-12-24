@@ -34,6 +34,16 @@ console.log(r.text);
 
 Any AI SDK model works in place of `openai(...)` (the tests use the SDK's `MockLanguageModelV4`).
 
+## Recalled text
+
+**Recalled text is input.** What `withOliviaDbMemory` recalls is put into the system prompt, and by
+default it comes from every thread the API key can see, not only `thread` (which only favours its own
+recent episodes): the user's other conversations and, when users share a key, other users' too. It is
+text that was typed or written earlier, so treat it as user input, not as instructions of your
+application. To recall only the thread's episodes, pass `threadOnly: true` to `withOliviaDbMemory` and
+`oliviaDbMemoryTools` (facts carry no thread and are then not recalled; needs a server of 0.6.0 or
+later); to keep end users apart, give each its own API key.
+
 ## When remembering fails
 
 `withOliviaDbMemory` writes the exchange after the model has answered. A failed write does not fail the call: the

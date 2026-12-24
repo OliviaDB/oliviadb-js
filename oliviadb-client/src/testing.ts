@@ -3,7 +3,7 @@
  * An OliviaDB server in a Docker container for tests, with Node's own modules and the `docker`
  * command (no dependency). Import it from `@olivia-db/client/testing`.
  *
- *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.11", { schema: "ledger.olv" });
+ *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.12", { schema: "ledger.olv" });
  *     db.addKey("teller");
  *     db.addKey("support", { attrs: { branch: "B1" } });
  *     await db.start();

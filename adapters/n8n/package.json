@@ -32,7 +32,7 @@
     "test": "node --test test/*.test.mts"
   },
   "devDependencies": {
-    "n8n-workflow": "3.6.2"
+    "n8n-workflow": "3.7.2"
   },
   "peerDependencies": {
     "n8n-workflow": "*"

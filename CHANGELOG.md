@@ -9,6 +9,12 @@ server releases).
 ## [Unreleased]
 
 ## [0.7.0] - 2026-12-25
+
+### Security advisories
+
+- [GHSA-36wg-pm9r-24hh](https://github.com/OliviaDB/oliviadb-js/security/advisories/GHSA-36wg-pm9r-24hh): The HTTP client follows redirects and lets `NODE_TLS_REJECT_UNAUTHORIZED` turn off certificate checks.
+- [GHSA-5xhf-pmjr-jhgr](https://github.com/OliviaDB/oliviadb-js/security/advisories/GHSA-5xhf-pmjr-jhgr): A key part `.` or `..` changes which record is addressed.
+
 `oliviadb-embedded` of this release carries the 0.7.0 core: see the
 [release notes](https://docs.olivia-db.com/latest/release-notes/).
 

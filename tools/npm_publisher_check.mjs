@@ -32,7 +32,7 @@ async function idToken() {
 
 let refused = 0;
 for (const name of names) {
-  const url = `${registry}/-/npm/v1/oidc/token/exchange/package/${name.replace("/", "%2f")}`;
+  const url = `${registry}/-/npm/v1/oidc/token/exchange/package/${name.replaceAll("/", "%2f")}`;
   const { status, body } = await json(url, {
     method: "POST",
     headers: { Authorization: `Bearer ${await idToken()}` },

@@ -5,7 +5,31 @@
  * imports from here. It mirrors the Rust SDK's `oliviadb::v2`: `Version`, `Decimal`, key text,
  * the retry controller, `Reported`, and the wire forms of generated read, draft and patch types.
  */
-import { DecodeError, Instant, PlainDate as LegacyPlainDate } from "./dsl.ts";
+import { brandErrors } from "./brand.ts";
+import type { Outcome } from "./index.ts";
+import { ConditionFailedError, OliviaDbError } from "./index.ts";
+import {
+  Db,
+  DecodeError,
+  Instant,
+  nodeType,
+  Path,
+  compareValues,
+  storedResult,
+  TXN_RETRIES,
+  requireNames,
+  type DeclaredCondition,
+  PlainDate as LegacyPlainDate,
+  v2Transport,
+  type CanWatch,
+  type Snapshot,
+  type Walk,
+  type V2Transport,
+  type WatchOptions,
+  type WatchStream,
+} from "./dsl.ts";
+export { declaredCondition, type DeclaredCondition } from "./dsl.ts";
+export type { CanWatch } from "./dsl.ts";
 
 // ---- Version (6.1) ----
 
@@ -16,6 +40,8 @@ const U64_MAX = (1n << 64n) - 1n;
  * losslessly. Canonical decimal text, strict equality, unsigned order.
  */
 export class Version {
+  /** Says to the version 1 client that this is a version (it is passed as it is). */
+  readonly isOliviaDbVersion = true as const;
   readonly #bits: bigint;
   private constructor(bits: bigint) {
     this.#bits = bits;
@@ -103,18 +129,33 @@ function digitsOf(n: bigint): number {
   return (n < 0n ? -n : n).toString().length;
 }
 
+let decimalGate = false;
+
+const ROUNDING_MODES: readonly string[] = ["exact", "down", "up", "floor", "ceiling", "half-up", "half-even"];
+
 /** An exact decimal: `unscaled` times ten to the power of minus `scale`. A `number` is never accepted. */
 export class Decimal {
   readonly #unscaled: bigint;
   readonly #scale: number;
   private constructor(unscaled: bigint, scale: number) {
+    // `private` is a TypeScript-only check: plain JavaScript can call `new Decimal(5n, -2)`. Only
+    // the factories open this gate (OliviaDB/oliviadb#341).
+    if (!decimalGate)
+      throw new TypeError("Decimal has no public constructor: use Decimal.parse, fromInt or fromDigits");
     this.#unscaled = unscaled;
     this.#scale = scale;
   }
   private static checked(unscaled: bigint, scale: number): Decimal {
+    if (!Number.isInteger(scale) || scale < 0)
+      throw new RangeError(`Decimal: the scale ${scale} is not a non-negative integer`);
     if (scale > MAX_DIGITS || digitsOf(unscaled) > MAX_DIGITS)
       throw new DecodeError(`decimal with more than ${MAX_DIGITS} digits`);
-    return new Decimal(unscaled, scale);
+    decimalGate = true;
+    try {
+      return new Decimal(unscaled, scale);
+    } finally {
+      decimalGate = false;
+    }
   }
   /** `[-]digits[.digits]`; the length is checked before any conversion. `-0.00` is zero. */
   static parse(text: string): Decimal {
@@ -133,8 +174,10 @@ export class Decimal {
     return Decimal.checked(BigInt(v), 0);
   }
   static fromDigits(negative: boolean, magnitude: string, scale: number): Decimal {
-    if (!/^\d+$/.test(magnitude))
-      throw new DecodeError(`${JSON.stringify(magnitude.slice(0, 80))} is not decimal digits`);
+    if (typeof magnitude !== "string" || !/^\d+$/.test(magnitude))
+      throw new DecodeError(`${JSON.stringify(String(magnitude).slice(0, 80))} is not decimal digits`);
+    if (magnitude.length > 2 * MAX_DIGITS)
+      throw new DecodeError(`${magnitude.slice(0, 32)}... has more than ${MAX_DIGITS} digits`);
     const n = BigInt(magnitude);
     return Decimal.checked(negative ? -n : n, scale);
   }
@@ -176,6 +219,11 @@ export class Decimal {
    * drop a non-zero digit, the others round as their names say (no mode is chosen for the caller).
    */
   rescale(scale: number, mode: RoundingMode): Decimal {
+    // The type requires a mode, plain JavaScript does not: lowering a scale without one used to
+    // truncate silently (OliviaDB/oliviadb#341).
+    if (!ROUNDING_MODES.includes(mode))
+      throw new TypeError(`rescale needs a rounding mode, one of ${ROUNDING_MODES.join(", ")}`);
+    if (!Number.isInteger(scale) || scale < 0) throw new RangeError("rescale: the scale is a non-negative integer");
     if (scale >= this.#scale) return Decimal.checked(this.#unscaled * pow10(scale - this.#scale), scale);
     const f = pow10(this.#scale - scale);
     let q = this.#unscaled / f;
@@ -288,7 +336,8 @@ export function parseKey(text: string): string[][] {
 
 // ---- retry controller (9.4) ----
 
-/** Send budget of one logical call. The default is one send and no wait. */
+/** Send budget of one logical call. The default is one send and no wait.
+ *  @deprecated since 0.7.0: no client call uses it (a v2 call is sent once, a keyed one again under its key); it goes in 0.8. */
 export interface RetryBudget {
   /** One monotonic deadline over queueing, sends and waits, in milliseconds. */
   readonly deadlineMs: number;
@@ -296,6 +345,7 @@ export interface RetryBudget {
   readonly maxSends: number;
 }
 
+/** @deprecated since 0.7.0: no client call uses it (a v2 call is sent once, a keyed one again under its key); it goes in 0.8. */
 export const RetryBudgets = {
   /** One send, no wait: the default of every v2 call. */
   single: { deadlineMs: 0, maxSends: 1 } as RetryBudget,
@@ -373,6 +423,8 @@ function backoff(afterSend: number): number {
 /**
  * Runs `f` under `budget`. `f` receives the `Attempt` it must spend on exactly one send and
  * throws `AttemptFailed` when it fails; any other error passes through. Lost writes are never sent again.
+ *
+ * @deprecated since 0.7.0: no client call uses it (a v2 call is sent once, a keyed one again under its key); it goes in 0.8.
  */
 export async function runRetry<T, E>(
   kind: CallKind,
@@ -549,6 +601,14 @@ export class Masked {
   toString(): string {
     return this.#text;
   }
+  /** `JSON.stringify` writes the text the server sent. */
+  toJSON(): string {
+    return this.#text;
+  }
+  /** Whether another masked value shows the same text. */
+  equals(other: Masked): boolean {
+    return this.#text === other.#text;
+  }
   static readonly codec: Codec<Masked> = {
     name: "masked",
     decode: (v) => (typeof v === "string" ? new Masked(v) : bad("masked text", v)),
@@ -676,3 +736,1422 @@ export class Find<T> {
     return { index: text(a.index, "index"), hits, next: typeof a.next === "string" ? a.next : undefined };
   }
 }
+
+/** A key of a transaction that is sent again safely (OliviaDB/oliviadb#322): the operation it is for (a member of a
+ *  constant object or string enum, `LedgerOp.Post`, whose value names it) and the value that tells one such operation from another. The wire key is
+ *  `post:r1` in every SDK: the name in lower case without underscores, `:`, the value. */
+export function idempotencyKey(scope: string, value: string): string {
+  return `${scope.replaceAll("_", "").toLowerCase()}:${value}`;
+}
+
+/** One path of `Db2.getMany`: the node, or this path's own refusal (403 not granted, 404 not there). */
+export interface BatchItem<T> {
+  readonly path: string;
+  readonly value: T | undefined;
+  readonly error: OliviaDbError | undefined;
+}
+
+/** The answer of `Db2.getMany`: one item per path, in the order asked, read at one version. */
+export interface BatchAnswer<T> {
+  readonly items: readonly BatchItem<T>[];
+  readonly version: Version;
+}
+
+/** One hit of a search, the best first. */
+export interface Scored<T> {
+  readonly score: number;
+  readonly value: T;
+}
+
+// ---- the database handle (OliviaDB/oliviadb#565) ----
+//
+// Generated code builds keys, reads, drafts and patches; `Db2` sends them. Every write is one operation of
+// `POST /v1/txn` (spec native-protocol.md 4.11), so conditions, `returning` and the idempotency key are the same
+// on a single write and in a transaction. A node is named by the keys of its levels, root first:
+// `db.get(Account, CustomerKey.at({ id: "C1" }), AccountKey.at({ number: "A1" }))`.
+
+/** A key of one level of a path, as the generated `XKey.at(...)` makes it: the node type's path (`Customer/Account`)
+ *  and the `key` object. */
+export interface NodeKey {
+  readonly tpath: string;
+  readonly wire: Record<string, unknown>;
+  /** The key parts' wire names, in order (generated keys have them): an answer's path is read back with them. */
+  readonly names?: readonly string[];
+}
+
+/*
+ * What a profile grants on a node type (`spec/sdk-dsl.md` 3, OliviaDB/oliviadb#355): the generated keys carry
+ * these brands and the write calls ask for them, so a write the profile does not grant does not type-check.
+ * They exist for the type checker only: nothing is set at run time or sent, and the server decides every write.
+ */
+declare const canInsert: unique symbol;
+declare const canUpdate: unique symbol;
+declare const canDelete: unique symbol;
+declare const canPut: unique symbol;
+/** A key (or key type) of a node type the code may insert. */
+export interface CanInsert {
+  readonly [canInsert]: true;
+}
+/** A key of a node type the code may update. */
+export interface CanUpdate {
+  readonly [canUpdate]: true;
+}
+/** A key of a node type the code may delete, with what is under the node. */
+export interface CanDelete {
+  readonly [canDelete]: true;
+}
+/** A key of a node type the code may `put`: insert it and update every field a new node sets. */
+export interface CanPut {
+  readonly [canPut]: true;
+}
+/** The keys of a node's levels, root first; the last one, the node written, carries the grant `G`. */
+export type Target<G> = readonly [...NodeKey[], NodeKey & G];
+
+/** The path of the node the keys name, root first (`Customer/C1/Account/A1`). */
+export function nodePath(...keys: NodeKey[]): string {
+  if (keys.length === 0) throw new DecodeError("a node is named by at least one key");
+  const out: string[] = [];
+  for (const k of keys) {
+    const wire = { ...k.wire };
+    const twin = wire["~"];
+    delete wire["~"];
+    let level = Object.values(wire)
+      .map((p) => encodeKeyPart(typeof p === "string" ? p : String(p)))
+      .join(",");
+    if (typeof twin === "string") level += `~${encodeKeyPart(twin)}`;
+    out.push(encodeKeyPart(k.tpath.slice(k.tpath.lastIndexOf("/") + 1)));
+    if (level !== "") out.push(level);
+  }
+  return out.join("/");
+}
+
+/** One condition of `where` or `after` (4.11): the node's field values (a value, or a comparison such as
+ *  `{ ge: "0" }`), with a name a refusal reports as `conditionName`. */
+export interface Condition {
+  readonly cond: Record<string, unknown>;
+  readonly name?: string;
+}
+
+/** A comparison in a condition: at least one of `eq`, `ne`, `gt`, `ge`, `lt`, `le`. */
+export interface Cmp<T> {
+  readonly eq?: T;
+  readonly ne?: T;
+  readonly gt?: T;
+  readonly ge?: T;
+  readonly lt?: T;
+  readonly le?: T;
+}
+
+const CMP_OPS = ["eq", "ne", "gt", "ge", "lt", "le"] as const;
+
+function isCmp(x: unknown): x is Cmp<unknown> {
+  if (x === null || typeof x !== "object" || Object.getPrototypeOf(x) !== Object.prototype) return false;
+  const keys = Object.keys(x);
+  return keys.length > 0 && keys.every((k) => (CMP_OPS as readonly string[]).includes(k));
+}
+
+/** A condition member on the wire: a value (equal) or the comparisons of a `Cmp`, encoded (used by generated `XCond`). */
+export function condValue<T>(x: NoInfer<T | Cmp<T>>, c: Codec<T>): unknown {
+  if (isCmp(x)) {
+    const out: Record<string, unknown> = {};
+    for (const op of CMP_OPS) {
+      const v = (x as Record<string, T | undefined>)[op];
+      if (v !== undefined) out[op] = c.encode(v);
+    }
+    return out;
+  }
+  return c.encode(x);
+}
+
+/** What one operation of a write did. */
+export interface Result {
+  readonly op: string;
+  readonly path: string | undefined;
+  readonly values: Record<string, unknown> | undefined;
+}
+
+/** A read class a handle returns the node as: generated `Customer`. */
+export interface ReadOf<T> {
+  fromWire(node: unknown): T;
+}
+
+/** An operation of a transaction whose `returning` values are read as `T` after the commit: `w.get(handle)`. */
+export interface Handle<T> {
+  readonly index: number;
+  readonly read: ReadOf<T>;
+  readonly keys: readonly NodeKey[];
+}
+
+/** A write's answer: the version it was committed at, one result per operation, and `replayed`. */
+export class Written2 {
+  readonly version: Version;
+  readonly results: readonly Result[];
+  readonly replayed: boolean | undefined;
+  constructor(v: unknown) {
+    const a = v as { version?: unknown; results?: unknown; replayed?: unknown } | null;
+    this.version = Version.fromJson(a?.version);
+    this.results = (Array.isArray(a?.results) ? (a.results as Record<string, unknown>[]) : []).map((r) => ({
+      op: typeof r.op === "string" ? r.op : "",
+      path: typeof r.path === "string" ? r.path : undefined,
+      values: r.values !== null && typeof r.values === "object" ? (r.values as Record<string, unknown>) : undefined,
+    }));
+    this.replayed = typeof a?.replayed === "boolean" ? a.replayed : undefined;
+  }
+  /** The node an operation answered (`returning`), as the generated read class the handle names. */
+  get<T>(h: Handle<T>): T {
+    const r = this.results[h.index];
+    if (r === undefined || r.values === undefined)
+      throw new DecodeError(`operation ${h.index} answered no values (ask for returning)`);
+    const last = h.keys[h.keys.length - 1];
+    return h.read.fromWire({ key: r.path !== undefined ? keyOfPath(last, r.path) : last.wire, fields: r.values });
+  }
+}
+
+/** The key object of the node an answer's `path` names (the last level's parts in the order of the key's `names`;
+ *  `~ordinal` of a twin): an auto-key insert learns its key this way. */
+function keyOfPath(key: NodeKey, path: string): Record<string, unknown> {
+  const names = key.names ?? Object.keys(key.wire).filter((n) => n !== "~");
+  const last = path.slice(path.lastIndexOf("/") + 1);
+  const tilde = last.indexOf("~");
+  const parts = (tilde < 0 ? last : last.slice(0, tilde)).split(",").map(decodeKeyPart);
+  if (parts.length !== names.length)
+    throw new DecodeError(
+      `the answer's path ${JSON.stringify(path)} has ${parts.length} key parts, ${names.length} expected`,
+    );
+  const out: Record<string, unknown> = {};
+  names.forEach((n, i) => (out[n] = parts[i]));
+  if (tilde >= 0) out["~"] = decodeKeyPart(last.slice(tilde + 1));
+  return out;
+}
+
+/** The conditions of a write. `returning`: a read class (the node comes back as that type), `true`, or field names. */
+export interface Guards<T = unknown> {
+  readonly where?: readonly Condition[];
+  /** Conditions the schema declares on the node's type (`AccountCondition.open`; capability `txn.require`). */
+  readonly require?: readonly DeclaredCondition[];
+  readonly after?: readonly Condition[];
+  readonly ifVersion?: Version;
+  /** With `ifVersion`: nothing below the node changed either. */
+  readonly aggregate?: boolean;
+  readonly returning?: ReadOf<T> | true | readonly string[];
+}
+
+function wireCondition(c: Condition): Record<string, unknown> {
+  return c.name === undefined ? { cond: c.cond } : { name: c.name, cond: c.cond };
+}
+
+function readOf<T>(r: Guards<T>["returning"]): ReadOf<T> | undefined {
+  return r !== undefined && r !== true && !Array.isArray(r) && "fromWire" in (r as object)
+    ? (r as ReadOf<T>)
+    : undefined;
+}
+
+function guardsBody<T>(g: Guards<T>, update: boolean, path: string): Record<string, unknown> {
+  const b: Record<string, unknown> = {};
+  if (g.require?.length) b.require = requireNames(g.require, nodeType(path));
+  if (g.where?.length) b.where = g.where.map(wireCondition);
+  if (g.after?.length) {
+    if (!update) throw new DecodeError("a delete has no after");
+    b.after = g.after.map(wireCondition);
+  }
+  if (g.ifVersion !== undefined) {
+    b.if_version = g.ifVersion.toString();
+    if (g.aggregate) b.scope = "aggregate";
+  } else if (g.aggregate) throw new DecodeError("aggregate: give ifVersion too");
+  if (g.returning !== undefined) {
+    if (!update) throw new DecodeError("a delete has no returning");
+    b.returning = Array.isArray(g.returning) ? [...(g.returning as string[])] : true;
+  }
+  return b;
+}
+
+/** What turns a generated patch into the members of an update: the function `toFields`, or the generated patch
+ *  object itself (`CustomerPatch`), which also has `toAdd` when the type has numeric fields. */
+export type PatchCodec<P> =
+  | ((p: P) => Record<string, unknown>)
+  | { toFields(p: P): Record<string, unknown>; toAdd?(p: P): Record<string, unknown> };
+
+/** The key of a transaction's operations: the module's own, so that a program cannot change what is sent. */
+const OPS: unique symbol = Symbol("oliviadb.txn-ops");
+
+/** A value `Txn2.updateAs` bound to a name; `valueIn` reads it from the answer. */
+export class Bound {
+  readonly name: string;
+  readonly op: number;
+  readonly field: string;
+  constructor(name: string, op: number, field: string) {
+    this.name = name;
+    this.op = op;
+    this.field = field;
+  }
+  /** The new value of the field, as the server sent it. */
+  valueIn(w: Written2): unknown {
+    return w.results[this.op]?.values?.[this.field];
+  }
+}
+
+/** The path of a new node of type `tpath` under `parents`, its last key part `part`. */
+function childPath(tpath: string, parents: NodeKey[], part: string): string {
+  const above = parents.length > 0 ? nodePath(...parents) + "/" : "";
+  return `${above}${encodeKeyPart(tpath.slice(tpath.lastIndexOf("/") + 1))}/${part}`;
+}
+
+/** The operations of one transaction. */
+export class Txn2 {
+  readonly [OPS]: Record<string, unknown>[] = [];
+  idempotencyKey: string | undefined;
+  /** The transaction handle the caller gave (`transaction(.., { txnId })`). */
+  txnId: string | undefined;
+  /** The number of the run of the function in `Db2.runTxn` (1, 2, ... after each 412). */
+  readonly attempt: number;
+  readonly #db: Db2 | undefined;
+  /** The (path, version) pairs this run read itself: only such a version makes a run repeatable. */
+  readonly #seen = new Set<string>();
+  readonly #names = new Set<string>();
+  #pending = 0;
+
+  constructor(db?: Db2, attempt = 1) {
+    this.#db = db;
+    this.attempt = attempt;
+  }
+
+  /** Operations of this transaction that are still reading (an `updateChecked` nobody awaited). */
+  get pending(): number {
+    return this.#pending;
+  }
+
+  /** Read a node now, with its version. The read is **not part of the transaction**: the commit does not
+   *  depend on it unless the version is given to `unchangedSince` or `ifVersion`. For a read the commit checks
+   *  use `read`. */
+  async peek<T>(read: ReadOf<T>, ...keys: NodeKey[]): Promise<Versioned<T>> {
+    if (this.#db === undefined)
+      throw new DecodeError("this Txn2 has no handle to read with: use Db2.transaction or Db2.runTxn");
+    const v = await this.#db.getVersioned(read, ...keys);
+    this.#seen.add(`${nodePath(...keys)}\n${v.version.toString()}`);
+    return v;
+  }
+
+  /** `peek` whose node is part of the transaction: the commit fails with a 412 when the node changed after this
+   *  read (spec `sdk-dsl.md` 3), and `Db2.runTxn` then runs the function again. What is under the node is not
+   *  covered: `unchangedSinceAggregate` covers it. */
+  async read<T>(read: ReadOf<T>, ...keys: NodeKey[]): Promise<Versioned<T>> {
+    const v = await this.peek(read, ...keys);
+    this.unchangedSince(keys, v.version);
+    return v;
+  }
+
+  /** The transaction applies only if the node is as it was at `version` (412 otherwise). */
+  unchangedSince(keys: NodeKey[], version: Version): void {
+    this[OPS].push({ op: "unchanged", path: nodePath(...keys), since: version.toString() });
+  }
+
+  /** The transaction applies only if the node **and everything under it** is as it was at `version`: a child
+   *  added, changed or removed since is a change (412). The server refuses it under a profile with `rows`
+   *  rules in the aggregate and above 100,000 nodes. */
+  unchangedSinceAggregate(keys: NodeKey[], version: Version): void {
+    this[OPS].push({ op: "unchanged", path: nodePath(...keys), since: version.toString(), scope: "aggregate" });
+  }
+
+  /** Read the node, give its model to `f`, and write the patch `f` returns on the condition that the node is
+   *  unchanged since the read. `undefined` writes nothing, and the transaction still depends on the read. */
+  async updateChecked<T, P>(
+    read: ReadOf<T>,
+    codec: PatchCodec<P>,
+    keys: Target<CanUpdate>,
+    f: (model: T) => P | undefined,
+  ): Promise<void> {
+    this.#pending++;
+    try {
+      const v = await this.peek(read, ...keys);
+      const patch = f(v.model);
+      if (patch === undefined) this.unchangedSince([...keys], v.version);
+      else this.update(patch, codec, keys, { ifVersion: v.version });
+    } finally {
+      this.#pending--;
+    }
+  }
+
+  /** A precondition on field values (`check(keys, LedgerCond, { status: "open" })`): the transaction fails with
+   *  412, and `runTxn` does not run it again, when a field differs. Changes of other fields do not count. */
+  check<C>(keys: NodeKey[], codec: { toCond(c: C): Record<string, unknown> }, where: C): void {
+    const cond = codec.toCond(where);
+    if (Object.keys(cond).length === 0)
+      throw new DecodeError("check: the condition names no field, so it would check nothing");
+    this[OPS].push({ op: "check", path: nodePath(...keys), where: cond });
+  }
+
+  /** An update whose `add` of `field` (the wire name) is bound to `name` (letters, digits, `_`): a later
+   *  `insertBound` of this transaction uses the new value as its key, without a read. */
+  updateAs<P>(patch: P, codec: PatchCodec<P>, keys: Target<CanUpdate>, name: string, field: string): Bound {
+    this.update(patch, codec, keys);
+    const op = this[OPS].at(-1)!;
+    if ((op.add as Record<string, unknown> | undefined)?.[field] === undefined) {
+      this[OPS].pop();
+      throw new DecodeError(`updateAs: the patch has no add of ${field}`);
+    }
+    op.as = { [name]: field };
+    this.#names.add(name);
+    return new Bound(name, this[OPS].length - 1, field);
+  }
+
+  /** `draft` as a new node whose last key part (one integer or decimal) is the value `bound` by `updateAs`
+   *  earlier in this transaction. `type` and `parents` as for `insertAuto`. */
+  insertBound<D>(
+    draft: D,
+    toFields: (d: D) => Record<string, unknown>,
+    bound: Bound,
+    type: { readonly tpath: string; readonly names: readonly string[] } & CanInsert,
+    parents: NodeKey[],
+  ): void {
+    if (!this.#names.has(bound.name)) throw new DecodeError(`$${bound.name} is not bound in this transaction`);
+    this.write("insert", childPath(type.tpath, parents, `$${bound.name}`), draft, toFields, [], {});
+  }
+
+  /** Whether another run can succeed: the version the refused operation states was read by this run. A version
+   *  the caller gave is the same in every run (OliviaDB/oliviadb#351). */
+  mayRunAgain(e: OliviaDbError): boolean {
+    const guards = this[OPS].map((op) => {
+      const v = op.since ?? op.if_version;
+      return v === undefined ? undefined : `${op.path as string}\n${v as string}`;
+    });
+    const i = e.problem.op_index;
+    if (typeof i === "number" && i >= 0 && i < guards.length) {
+      const g = guards[i];
+      return g !== undefined && this.#seen.has(g);
+    }
+    const stated = guards.filter((g) => g !== undefined);
+    return stated.length > 0 && stated.every((g) => this.#seen.has(g));
+  }
+
+  insert<D, T = unknown>(
+    draft: D,
+    toFields: (d: D) => Record<string, unknown>,
+    keys: Target<CanInsert>,
+    returning?: ReadOf<T>,
+  ): Handle<T> | undefined {
+    return this.write("insert", nodePath(...keys), draft, toFields, keys, { returning });
+  }
+
+  /**
+   * An insert of a node whose last key part the server assigns (`auto per_parent`): `type` is the generated key
+   * object (`AccountKey`, with `tpath` and `names`), `parents` the keys of the levels above, root first. The new
+   * key is in the answer's path (`Written2.results[i].path`); with `returning` the handle reads it back typed.
+   */
+  insertAuto<D, T = unknown>(
+    draft: D,
+    toFields: (d: D) => Record<string, unknown>,
+    type: { readonly tpath: string; readonly names: readonly string[] } & CanInsert,
+    parents: NodeKey[],
+    returning?: ReadOf<T>,
+  ): Handle<T> | undefined {
+    const path = childPath(type.tpath, parents, "+");
+    return this.write("insert", path, draft, toFields, [{ tpath: type.tpath, wire: {}, names: type.names }], {
+      returning,
+    });
+  }
+
+  /** `draft` as the node `keys` name, updating it when it is there and inserting it when it is not (`put`,
+   *  native-protocol.md 4.11): the answer's op says which. */
+  put<D, T = unknown>(
+    draft: D,
+    toFields: (d: D) => Record<string, unknown>,
+    keys: Target<CanPut>,
+    g: Guards<T> = {},
+  ): Handle<T> | undefined {
+    return this.write("put", nodePath(...keys), draft, toFields, keys, g);
+  }
+
+  private write<D, T>(
+    op: string,
+    path: string,
+    draft: D,
+    toFields: (d: D) => Record<string, unknown>,
+    keys: readonly NodeKey[],
+    g: Guards<T>,
+  ): Handle<T> | undefined {
+    const read = readOf(g.returning);
+    this[OPS].push({ op, path, fields: toFields(draft), ...guardsBody(g, true, path) });
+    return read ? { index: this[OPS].length - 1, read, keys } : undefined;
+  }
+
+  /** `patch` on the node `keys` name; with `returning` a read class the handle gives the node back as that type. */
+  update<P, T = unknown>(
+    patch: P,
+    codec: PatchCodec<P>,
+    keys: Target<CanUpdate>,
+    g: Guards<T> = {},
+  ): Handle<T> | undefined {
+    const toFields = typeof codec === "function" ? codec : (p: P) => codec.toFields(p);
+    const add = typeof codec === "function" || codec.toAdd === undefined ? {} : codec.toAdd(patch);
+    const fields = toFields(patch);
+    if (Object.keys(fields).length === 0 && Object.keys(add).length === 0)
+      throw new DecodeError("the patch sets and adds no field (a member left out stays)");
+    const read = readOf(g.returning);
+    const body: Record<string, unknown> = {};
+    if (Object.keys(fields).length > 0 || Object.keys(add).length === 0) body.fields = fields;
+    if (Object.keys(add).length > 0) body.add = add;
+    this[OPS].push({ op: "update", path: nodePath(...keys), ...body, ...guardsBody(g, true, nodePath(...keys)) });
+    return read ? { index: this[OPS].length - 1, read, keys } : undefined;
+  }
+
+  delete(keys: Target<CanDelete>, g: Guards<unknown> & { ifExists?: boolean } = {}): void {
+    const op: Record<string, unknown> = {
+      op: "delete",
+      path: nodePath(...keys),
+      ...guardsBody(g, false, nodePath(...keys)),
+    };
+    if (g.ifExists) op.if_exists = true;
+    this[OPS].push(op);
+  }
+}
+
+// ---- field handles and totals (sdk-dsl 3.5) ----
+
+/** A field of the read type `R` that the profile shows as stored: `Db2.groupBy` takes it. */
+export class GroupField<R, T> {
+  declare readonly _read?: (r: R) => R;
+  readonly name: string;
+  readonly codec: Codec<T>;
+  constructor(name: string, codec: Codec<T>) {
+    this.name = name;
+    this.codec = codec;
+  }
+}
+/** A field with an order: `Db2.min` and `Db2.max` take it. */
+export class OrderField<R, T> extends GroupField<R, T> {
+  declare readonly _ordered: true;
+}
+/** An integer or decimal field: `Db2.sum` and `Db2.avg` take it. */
+export class SumField<R, T> extends OrderField<R, T> {
+  declare readonly _summable: true;
+}
+
+type Dated<R> = GroupField<R, LegacyPlainDate> | GroupField<R, Instant>;
+/** The group key `year(field)`: the value cut to the first day of its year. */
+export function year<R>(f: Dated<R>): GroupField<R, LegacyPlainDate> {
+  return new GroupField(`year(${f.name})`, W.date);
+}
+/** The group key `month(field)`. */
+export function month<R>(f: Dated<R>): GroupField<R, LegacyPlainDate> {
+  return new GroupField(`month(${f.name})`, W.date);
+}
+/** The group key `day(field)`. */
+export function day<R>(f: Dated<R>): GroupField<R, LegacyPlainDate> {
+  return new GroupField(`day(${f.name})`, W.date);
+}
+
+/** One group of `Db2.groupBy`: the key (field name, or `month(posted)`, to value; `undefined` for no value),
+ *  the number of items and the exact sum of the field given. */
+export interface Group {
+  key: Record<string, unknown>;
+  count: bigint;
+  sum?: bigint | Decimal;
+}
+
+/** A sum of the server's answer: text, and it may be wider than the field's type. */
+function totalOf<R>(f: GroupField<R, unknown>, v: unknown): bigint | Decimal {
+  if (typeof v === "string") {
+    if (f.codec === (W.decimal as Codec<unknown>)) return Decimal.parse(v);
+    if (/^-?\d+$/.test(v)) return BigInt(v);
+  }
+  throw new DecodeError(`sum of ${f.name}: ${JSON.stringify(v)} is not a sum`);
+}
+function addTotals(a: bigint | Decimal | undefined, b: bigint | Decimal): bigint | Decimal {
+  if (a === undefined) return b;
+  if (typeof a === "bigint") return a + (b as bigint);
+  return a.add(b as Decimal);
+}
+
+/** `total / n` at `scale` places, rounded once, from the integers. */
+function quotient(total: bigint | Decimal, n: bigint, scale: number, mode: RoundingMode): Decimal {
+  if (!Number.isInteger(scale) || scale < 0 || scale > MAX_DIGITS)
+    throw new DecodeError(`avg: scale ${scale} must be an integer from 0 to ${MAX_DIGITS}`);
+  if (!ROUNDING_MODES.includes(mode))
+    throw new TypeError(`avg needs a rounding mode, one of ${ROUNDING_MODES.join(", ")}`);
+  const text = total.toString();
+  const negative = text.startsWith("-");
+  const [whole, frac = ""] = (negative ? text.slice(1) : text).split(".");
+  const shift = scale - frac.length;
+  const num = BigInt(whole + frac) * pow10(Math.max(shift, 0));
+  const den = n * pow10(Math.max(-shift, 0));
+  let q = num / den;
+  const r = num % den;
+  if (r !== 0n) {
+    const half = 2n * r - den; // below, at or above one half
+    if (mode === "exact") throw new DecodeError(`avg: ${text} / ${n} does not end at ${scale} places`);
+    const away = {
+      down: false,
+      up: true,
+      floor: negative,
+      ceiling: !negative,
+      "half-up": half >= 0n,
+      "half-even": half > 0n || (half === 0n && q % 2n === 1n),
+    }[mode];
+    if (away) q += 1n;
+  }
+  return Decimal.fromDigits(negative && q !== 0n, q.toString(), scale);
+}
+
+/** The answers of an aggregate over a whole listing, a request per page, in one state. */
+async function* totals<T>(
+  t: V2Transport,
+  l: Listing<T, never, never>,
+  params: Record<string, string>,
+): AsyncGenerator<Record<string, unknown>> {
+  const { spec, options: o } = l;
+  if (spec.index !== undefined)
+    throw new DecodeError("the listing of an index has no totals: the server has no aggregate over an index");
+  for (const [name, given] of [
+    ["limit", o.limit !== undefined],
+    ["after", o.after !== undefined],
+    ["descending", o.desc === true],
+  ] as const)
+    if (given) throw new DecodeError(`a total is of the whole listing: it takes no ${name}`);
+  let pinned = o.asOf;
+  let pin = true;
+  let after: string | undefined;
+  for (;;) {
+    // With count=true the answer is JSON over the native protocol too.
+    const q: Record<string, string> = {
+      limit: String(Math.min(spec.grantLimit ?? 1000, 1000)),
+      count: "true",
+      ...params,
+    };
+    if (o.from !== undefined) q.from = o.from;
+    if (o.to !== undefined) q.to = o.to;
+    if (o.where !== undefined) q.where = o.where;
+    if (after !== undefined) q.after = after;
+    if (pinned !== undefined) q.as_of = pinned;
+    let v: Record<string, unknown>;
+    try {
+      v = await t.total(spec.path, q);
+    } catch (e) {
+      const soft = o.snapshot === "any" && pin && o.asOf === undefined && pinned !== undefined;
+      if (!(soft && e instanceof OliviaDbError && e.refusesAsOf)) throw e;
+      pinned = undefined;
+      pin = false;
+      continue;
+    }
+    yield v;
+    if (pinned === undefined && pin) pinned = Version.member(v, "version").toString();
+    if (typeof v.next !== "string") return;
+    if (v.next === after)
+      throw new DecodeError("the total's next did not advance: stopped instead of reading the same page again");
+    after = v.next;
+  }
+}
+
+async function* aggregates<T, R>(
+  t: V2Transport,
+  l: Listing<T, never, never>,
+  op: "sum" | "min" | "max",
+  f: GroupField<R, unknown>,
+): AsyncGenerator<{ value?: unknown; values?: unknown }> {
+  for await (const v of totals(t, l, { aggregate: `${op}:${f.name}` })) {
+    const a = v.aggregate as { value?: unknown; values?: unknown } | undefined;
+    if (a === undefined) throw new DecodeError(`${op} of ${f.name}: no aggregate in the answer`);
+    yield a;
+  }
+}
+
+// ---- listings (sdk-dsl 3.2, OliviaDB/oliviadb#353) ----
+
+/** Where a listing goes on: opaque text, to be stored and given back to `after`. */
+export class Cursor {
+  readonly text: string;
+  constructor(text: string) {
+    this.text = text;
+  }
+  toString(): string {
+    return this.text;
+  }
+}
+
+function cursorOf(parts: [string, string, string, string]): Cursor {
+  const bytes = new TextEncoder().encode(JSON.stringify(parts));
+  return new Cursor([...bytes].map((b) => b.toString(16).padStart(2, "0")).join(""));
+}
+
+function cursorParts(c: Cursor): [string, string, string, string] {
+  try {
+    if (/^(?:[0-9a-f]{2})+$/.test(c.text)) {
+      const bytes = Uint8Array.from(c.text.match(/../g) as string[], (h) => parseInt(h, 16));
+      const v: unknown = JSON.parse(new TextDecoder().decode(bytes));
+      if (Array.isArray(v) && v.length === 4 && v.every((x) => typeof x === "string"))
+        return v as [string, string, string, string];
+    }
+  } catch {
+    // Not the text of a cursor.
+  }
+  throw new DecodeError("this text is not a cursor of a listing");
+}
+
+/** The text of a `from`/`to` bound: the leading key parts that are given, in the key's order. */
+export function keyBound(wire: Record<string, unknown>, names: readonly string[]): string {
+  const parts: string[] = [];
+  for (const [i, n] of names.entries()) {
+    const x = wire[n];
+    if (x === undefined) {
+      const later = names.slice(i + 1).find((m) => wire[m] !== undefined);
+      if (later !== undefined)
+        throw new DecodeError(`a bound names the leading parts of the key: ${later} is given without ${n}`);
+      break;
+    }
+    parts.push(valueBound(x));
+  }
+  if (parts.length === 0) throw new DecodeError("a bound names at least the first part of the key");
+  return parts.join(",");
+}
+
+/** The text of one key or index part, from its wire value. */
+export function valueBound(wire: unknown): string {
+  return encodeKeyPart(typeof wire === "string" ? wire : String(wire));
+}
+
+interface ListOptions2 {
+  from?: string;
+  to?: string;
+  after?: Cursor;
+  limit?: number;
+  desc?: boolean;
+  where?: string;
+  asOf?: string;
+  snapshot?: Snapshot;
+}
+
+interface ListSpec<T> {
+  path: string;
+  index?: { name: string; key: string };
+  item: (node: unknown) => T;
+  stateAllowed: boolean;
+  /** The most nodes one request may examine: the grant's `limit`. */
+  grantLimit?: number;
+}
+
+/** One listing a profile grants, made by the generated `list...` function: the options are methods that each
+ *  return a new listing; `Db2.list` reads a page, `Db2.all` every item. `B` is what `from` and `to` take, `C`
+ *  the condition `where` takes (`never`: the listing has none). */
+export class Listing<T, B, C> {
+  /** @internal */
+  readonly spec: ListSpec<T>;
+  private readonly bound: ((b: B) => string) | undefined;
+  private readonly cond: ((c: C) => Record<string, unknown>) | undefined;
+  /** @internal */
+  readonly options: ListOptions2;
+  private constructor(
+    spec: ListSpec<T>,
+    bound: ((b: B) => string) | undefined,
+    cond: ((c: C) => Record<string, unknown>) | undefined,
+    options: ListOptions2 = {},
+  ) {
+    this.spec = spec;
+    this.bound = bound;
+    this.cond = cond;
+    this.options = options;
+  }
+
+  /** Used by generated code: the nodes under a collection path. */
+  static nodes<T, B, C>(
+    path: string,
+    read: ReadOf<T>,
+    bound: ((b: B) => string) | undefined,
+    cond: ((c: C) => Record<string, unknown>) | undefined,
+    stateAllowed: boolean,
+    grantLimit?: number,
+  ): Listing<T, B, C> {
+    return new Listing({ path, item: (n) => read.fromWire(n), stateAllowed, grantLimit }, bound, cond);
+  }
+
+  /** Used by generated code: the entries of an index, `key` its leading parts. */
+  static hits<R, B, C>(
+    index: string,
+    key: readonly string[],
+    read: ReadOf<R>,
+    bound: (b: B) => string,
+    cond: ((c: C) => Record<string, unknown>) | undefined,
+    stateAllowed: boolean,
+  ): Listing<FindHit<R>, B, C> {
+    const item = (h: unknown): FindHit<R> => {
+      const hit = h as { path: string; record: string; root: unknown };
+      return {
+        path: hit.path,
+        record: hit.record,
+        root: hit.root === undefined ? undefined : read.fromWire(hit.root),
+      };
+    };
+    return new Listing({ path: "", index: { name: index, key: key.join(",") }, item, stateAllowed }, bound, cond);
+  }
+
+  private with(o: ListOptions2): Listing<T, B, C> {
+    return new Listing(this.spec, this.bound, this.cond, { ...this.options, ...o });
+  }
+  private text(b: B): string {
+    if (this.bound === undefined)
+      throw new DecodeError(`the listing ${this.spec.path} has no from or to: its type has no key`);
+    return this.bound(b);
+  }
+  /** Starts at these leading key parts (inclusive): the lower end, in either order. */
+  from(bound: B): Listing<T, B, C> {
+    return this.with({ from: this.text(bound) });
+  }
+  /** Ends at these leading key parts (inclusive). */
+  to(bound: B): Listing<T, B, C> {
+    return this.with({ to: this.text(bound) });
+  }
+  /** Goes on behind a page's `cursor`. */
+  after(cursor: Cursor): Listing<T, B, C> {
+    return this.with({ after: cursor });
+  }
+  /** The most items of one page. */
+  limit(n: number): Listing<T, B, C> {
+    return this.with({ limit: n });
+  }
+  /** Reverse key order (not of an index listing). */
+  descending(): Listing<T, B, C> {
+    if (this.spec.index !== undefined) throw new DecodeError("an index listing has no descending order");
+    return this.with({ desc: true });
+  }
+  /** Only the items the condition holds for (the generated `...Cond`). */
+  where(condition: C): Listing<T, B, C> {
+    if (this.cond === undefined) throw new DecodeError("this listing has no condition");
+    return this.with({ where: JSON.stringify(this.cond(condition)) });
+  }
+  /** The state at a version or a moment (the profile must say `as_of allowed`). */
+  asOf(at: Version | Date): Listing<T, B, C> {
+    return this.with({ asOf: at instanceof Date ? at.toISOString() : at.toString() });
+  }
+  /** `"required"`: every page from one state, or the server's `ForbiddenError` (the profile does not say
+   *  `as_of allowed`). `"any"`: such a profile is read over the data as they change. Without it a page read is
+   *  `"any"` and a total (`Db2.sum`, ...) is `"required"`. */
+  snapshot(snapshot: Snapshot): Listing<T, B, C> {
+    if (snapshot !== "required" && snapshot !== "any")
+      throw new DecodeError(`snapshot is "required" or "any", not ${String(snapshot)}`);
+    return this.with({ snapshot });
+  }
+}
+
+/** One page of a listing. */
+export class Page<T> {
+  /** The page's values, or the hits of an index listing. */
+  readonly items: T[];
+  /** Where the listing goes on; absent after the last page. A page may hold no item and still have one. */
+  readonly cursor: Cursor | undefined;
+  /** Whether everything the listing read up to and including this page came from one state. */
+  readonly oneState: boolean;
+  /** The version the page was read at. */
+  readonly version: Version;
+  /** @internal */
+  readonly listing: Listing<T, never, never>;
+  constructor(
+    items: T[],
+    cursor: Cursor | undefined,
+    oneState: boolean,
+    version: Version,
+    listing: Listing<T, never, never>,
+  ) {
+    this.items = items;
+    this.cursor = cursor;
+    this.oneState = oneState;
+    this.version = version;
+    this.listing = listing;
+  }
+  get hasMore(): boolean {
+    return this.cursor !== undefined;
+  }
+}
+
+async function readPage<T>(t: V2Transport, l: Listing<T, never, never>): Promise<Page<T>> {
+  const { spec, options: o } = l;
+  const id = spec.index === undefined ? spec.path : `index:${spec.index.name}:${spec.index.key}`;
+  const order = o.desc ? "desc" : "asc";
+  let pinned = o.asOf;
+  let oneState = true;
+  const q: Record<string, string> = {};
+  if (o.from !== undefined) q.from = o.from;
+  if (o.to !== undefined) q.to = o.to;
+  if (o.after !== undefined) {
+    const [of, was, version, after] = cursorParts(o.after);
+    if (of !== id || was !== order)
+      throw new DecodeError(`the cursor is of another listing or order (${of} ${was}), not of ${id} ${order}`);
+    pinned ??= version === "" ? undefined : version;
+    if (pinned === undefined && o.snapshot === "required")
+      throw new DecodeError("the cursor carries no state: it is of a listing read without one");
+    oneState = pinned !== undefined;
+    q.after = after;
+  }
+  if (o.limit !== undefined) q.limit = String(o.limit);
+  if (o.desc) q.order = "desc";
+  if (o.where !== undefined) q.where = o.where;
+  if (pinned !== undefined) q.as_of = pinned;
+  let items: T[];
+  let next: string | undefined;
+  let version: Version;
+  if (spec.index === undefined) {
+    const v = (await t.list(spec.path, q)) as { nodes?: unknown; next?: unknown; version?: unknown };
+    if (!Array.isArray(v.nodes)) throw new DecodeError("a listing without nodes");
+    items = v.nodes.map((n) => spec.item(n));
+    next = typeof v.next === "string" ? v.next : undefined;
+    version = Version.parse(String(v.version));
+  } else {
+    if (spec.index.key !== "") q.key = spec.index.key;
+    const page = await t.lookupPage(spec.index.name, q);
+    items = page.hits.map((h) => spec.item(h));
+    next = page.next;
+    version = Version.parse(String(page.version));
+  }
+  if (pinned === undefined && (spec.stateAllowed || o.snapshot === "required")) pinned = version.toString();
+  const cursor = next === undefined ? undefined : cursorOf([id, order, pinned ?? "", next]);
+  return new Page(items, cursor, oneState, version, l);
+}
+
+/** Sends version 2 keys, drafts, patches and finds. `client` is an `OliviaDbClient` (HTTP), a native client or
+ *  an in-process one; a refusal rejects with the client's `OliviaDbError` family. */
+/** A `ref` field of the items of a page, made by the generated `...Include` objects: `Db2.include` reads the
+ *  nodes it names (spec sdk-dsl.md 3.7). */
+export class Include<T, R> {
+  /** The type path of the target (`Account/Txn`). */
+  readonly target: string;
+  /** The reference's text of one item; `undefined` when unset. */
+  readonly ref: (item: T) => string | undefined;
+  readonly read: ReadOf<R>;
+  constructor(target: string, ref: (item: T) => string | undefined, read: ReadOf<R>) {
+    this.target = target;
+    this.ref = ref;
+    this.read = read;
+  }
+  /** @internal */
+  path(text: string): string {
+    const types = this.target.split("/");
+    const keys = text.split("/");
+    if (types.length !== keys.length)
+      throw new DecodeError(`a reference to ${this.target} names ${types.length} levels, got ${JSON.stringify(text)}`);
+    return types.map((t, i) => `${t}/${keys[i]}`).join("/");
+  }
+}
+
+/** A page and the nodes a reference field of its items names (`Db2.include`). */
+export class Included<T, R> {
+  readonly page: Page<T>;
+  /** The targets that were read, by the reference's text. */
+  readonly targets: ReadonlyMap<string, R>;
+  /** The targets whose own read failed (forbidden, not found), by the reference's text. */
+  readonly failed: ReadonlyMap<string, OliviaDbError>;
+  /** Whether the page and the targets are of one state. */
+  readonly oneState: boolean;
+  constructor(
+    page: Page<T>,
+    targets: ReadonlyMap<string, R>,
+    failed: ReadonlyMap<string, OliviaDbError>,
+    oneState: boolean,
+  ) {
+    this.page = page;
+    this.targets = targets;
+    this.failed = failed;
+    this.oneState = oneState;
+  }
+  /** The target a reference names; `undefined` when it is unset or in `failed`. */
+  get(ref: Ref<unknown> | undefined): R | undefined {
+    return ref === undefined ? undefined : this.targets.get(ref.text());
+  }
+}
+
+/** Used by the generated `watch...` functions (spec sdk-dsl.md 3.8): the path of the levels (a level's type
+ *  name and its key, `undefined` for any node of the level) and the reads of the types a change may be of.
+ *  `Db2.changes` takes what it gives; a change's node is `{ type, node }`. */
+export function watching<C>(
+  levels: readonly (readonly [string, NodeKey | undefined])[],
+  reads: Readonly<Record<string, ReadOf<unknown>>>,
+): CanWatch<C> {
+  const path = levels.map(([leaf, key]) => (key === undefined ? `${encodeKeyPart(leaf)}/*` : nodePath(key))).join("/");
+  const types = Object.fromEntries(Object.entries(reads).map(([name, read]) => [name, [name, read] as const]));
+  return { path: Path.fromText(path), watchTypes: () => types } as unknown as CanWatch<C>;
+}
+
+/** A node and what is under it, read from one state (`Db2.getTree`, spec sdk-dsl.md 3.6). */
+export class Tree<T> {
+  readonly value: T;
+  /** The version of the state the whole tree was read from. */
+  readonly version: Version;
+  /** The listings the server cut (`each`, or more than 1000 nodes): the listing's path and where it goes on. */
+  readonly cuts: Readonly<Record<string, string>>;
+
+  constructor(value: T, version: Version, cuts: Readonly<Record<string, string>>) {
+    this.value = value;
+    this.version = version;
+    this.cuts = cuts;
+  }
+
+  get complete(): boolean {
+    return Object.keys(this.cuts).length === 0;
+  }
+
+  /** What the tree left out of `listing` (a generated `list...` under a node of the tree), as a listing that
+   *  starts behind the last node the tree holds; `undefined` when the tree holds all of it. It is read at the
+   *  tree's state; without `as_of allowed` as the data are now, and its page says so. */
+  rest<M, B, C>(listing: Listing<M, B, C>): Listing<M, B, C> | undefined {
+    const { path, index, stateAllowed } = listing.spec;
+    const after = this.cuts[path];
+    if (after === undefined || index !== undefined) return undefined;
+    return listing.after(cursorOf([path, "asc", stateAllowed ? this.version.toString() : "", after]));
+  }
+}
+
+/** A node and the version it was read at; `ifVersion` of a write takes it. */
+export interface Versioned<T> {
+  model: T;
+  version: Version;
+}
+
+export class Db2 {
+  private readonly t: V2Transport;
+  private readonly db: Db;
+  constructor(client: Parameters<typeof v2Transport>[0]) {
+    this.t = v2Transport(client);
+    this.db = new Db(client);
+  }
+
+  /** The changes under the watched paths, the stream of `Db.watchStarted` (spec sdk-dsl.md 8): it
+   *  resolves when the server has fixed the start, so a write made after it is on the stream. */
+  changes<C>(paths: CanWatch<C> | CanWatch<C>[], o: WatchOptions = {}): Promise<WatchStream<C>> {
+    return this.db.watchStarted(paths, o);
+  }
+
+  /** The node `keys` name, as the generated read class `read` shows it. */
+  async get<T>(read: ReadOf<T>, ...keys: NodeKey[]): Promise<T> {
+    return read.fromWire(await this.t.read(nodePath(...keys)));
+  }
+
+  /** `get` and the version the node was read at: `ifVersion` of a later write refuses it (412) when the node
+   *  changed since (spec native-protocol.md 4.11). */
+  async getVersioned<T>(read: ReadOf<T>, ...keys: NodeKey[]): Promise<Versioned<T>> {
+    const v = await this.t.read(nodePath(...keys));
+    return { model: read.fromWire(v), version: Version.member(v, "version") };
+  }
+
+  /** The node `keys` name (an array, root first) with what is under it, as the generated subtree `read` holds
+   *  it, from one state (`?tree=true`; the profile must `get` the node's `**`). `each` keeps the first children
+   *  of every listing under the node; what is left out is in `Tree.cuts` (`Tree.rest`). */
+  async getTree<T>(
+    read: ReadOf<T>,
+    keys: readonly NodeKey[],
+    o: { each?: number; asOf?: Version | Date } = {},
+  ): Promise<Tree<T>> {
+    const q: Record<string, string> = { tree: "true" };
+    if (o.each !== undefined) q.each = String(o.each);
+    if (o.asOf !== undefined) q.as_of = o.asOf instanceof Date ? o.asOf.toISOString() : o.asOf.toString();
+    const v = await this.t.tree(nodePath(...keys), q);
+    const next = (v as { next?: Record<string, unknown> }).next ?? {};
+    const cuts = Object.fromEntries(
+      Object.entries(next).filter((e): e is [string, string] => typeof e[1] === "string"),
+    );
+    return new Tree(read.fromWire(v), Version.member(v, "version"), cuts);
+  }
+
+  /** `get` of the state at a version or a moment (`written.version`, a `Date`): a time reads the newest state at
+   *  or before it (spec native-protocol.md 4.10; the profile must say `as_of allowed`; OliviaDB/oliviadb#325). */
+  async getAsOf<T>(read: ReadOf<T>, asOf: Version | Date, ...keys: NodeKey[]): Promise<T> {
+    return read.fromWire(
+      await this.t.read(nodePath(...keys), asOf instanceof Date ? asOf.toISOString() : asOf.toString()),
+    );
+  }
+
+  /** How many items the listing has. */
+  async count<T, B, C>(listing: Listing<T, B, C>): Promise<bigint> {
+    let n = 0n;
+    for await (const v of totals(this.t, listing as unknown as Listing<T, never, never>, {}))
+      n += BigInt(v.count as number | string);
+    return n;
+  }
+
+  private async added<R, B, C>(
+    listing: Listing<R, B, C>,
+    field: SumField<R, unknown>,
+  ): Promise<{ total: bigint | Decimal | undefined; values: bigint }> {
+    let total: bigint | Decimal | undefined;
+    let values = 0n;
+    for await (const a of aggregates(this.t, listing as unknown as Listing<R, never, never>, "sum", field)) {
+      if (a.value === undefined || a.value === null) continue;
+      total = addTotals(total, totalOf(field, a.value));
+      values += BigInt(a.values as number | string);
+    }
+    return { total, values };
+  }
+
+  /** The exact sum of a field: a `bigint` for an integer field, a `Decimal` for a decimal one, `undefined` for
+   *  no value. */
+  async sum<R, B, C, T>(
+    listing: Listing<R, B, C>,
+    field: SumField<R, T>,
+  ): Promise<(T extends Decimal ? Decimal : bigint) | undefined> {
+    return (await this.added(listing, field)).total as (T extends Decimal ? Decimal : bigint) | undefined;
+  }
+
+  /** The sum divided by the number of values, at `scale` places; `undefined` for no value. */
+  async avg<R, B, C>(
+    listing: Listing<R, B, C>,
+    field: SumField<R, unknown>,
+    scale: number,
+    rounding: RoundingMode,
+  ): Promise<Decimal | undefined> {
+    const { total, values } = await this.added(listing, field);
+    return total === undefined ? undefined : quotient(total, values, scale, rounding);
+  }
+
+  private async extreme<R, B, C, T>(
+    listing: Listing<R, B, C>,
+    op: "min" | "max",
+    field: OrderField<R, T>,
+  ): Promise<T | undefined> {
+    let best: T | undefined;
+    for await (const a of aggregates(this.t, listing as unknown as Listing<R, never, never>, op, field)) {
+      if (a.value === undefined || a.value === null) continue;
+      const x = field.codec.decode(a.value);
+      if (best === undefined || (op === "min" ? compareValues(x, best) < 0 : compareValues(x, best) > 0)) best = x;
+    }
+    return best;
+  }
+
+  /** The least value of a field, `undefined` for no value. */
+  min<R, B, C, T>(listing: Listing<R, B, C>, field: OrderField<R, T>): Promise<T | undefined> {
+    return this.extreme(listing, "min", field);
+  }
+
+  /** The greatest value of a field, `undefined` for no value. */
+  max<R, B, C, T>(listing: Listing<R, B, C>, field: OrderField<R, T>): Promise<T | undefined> {
+    return this.extreme(listing, "max", field);
+  }
+
+  /** One group per distinct value of one to four keys (fields, or `year`, `month`, `day` of one), with its
+   *  count and, with `sum`, its exact sum. In the order the server gave the groups first. */
+  async groupBy<R, B, C>(
+    listing: Listing<R, B, C>,
+    keys: readonly GroupField<R, unknown>[],
+    o: { sum?: SumField<R, unknown> } = {},
+  ): Promise<Group[]> {
+    const names = keys.map((k) => k.name);
+    if (names.length < 1 || names.length > 4 || new Set(names).size !== names.length)
+      throw new DecodeError(`groupBy takes one to four different keys, not ${names.join(",")}`);
+    const params: Record<string, string> = { group_by: names.join(",") };
+    if (o.sum !== undefined) params.aggregate = `sum:${o.sum.name}`;
+    const merged = new Map<string, Group & { raw: Record<string, unknown> }>();
+    for await (const v of totals(this.t, listing as unknown as Listing<R, never, never>, params)) {
+      if (!Array.isArray(v.groups)) throw new DecodeError("groupBy: no groups in the answer");
+      for (const g of v.groups as Array<{ key: Record<string, unknown>; count: unknown; aggregate?: unknown }>) {
+        const at = JSON.stringify(
+          names.map((n) => g.key[n] ?? null),
+          (_k, x: unknown) => (typeof x === "bigint" ? `${x}n` : x),
+        );
+        let cur = merged.get(at);
+        if (cur === undefined) merged.set(at, (cur = { key: {}, raw: g.key, count: 0n }));
+        cur.count += BigInt(g.count as number | string);
+        const a = g.aggregate as { value?: unknown } | undefined;
+        if (o.sum !== undefined && a?.value !== undefined && a.value !== null)
+          cur.sum = addTotals(cur.sum, totalOf(o.sum, a.value));
+      }
+    }
+    return [...merged.values()].map(({ raw, count, sum }) => {
+      const key: Record<string, unknown> = {};
+      for (const k of keys)
+        key[k.name] = raw[k.name] === null || raw[k.name] === undefined ? undefined : k.codec.decode(raw[k.name]);
+      return sum === undefined ? { key, count } : { key, count, sum };
+    });
+  }
+
+  /** One page of a listing (the generated `list...` functions). */
+  list<T, B, C>(listing: Listing<T, B, C>): Promise<Page<T>> {
+    return readPage(this.t, listing as unknown as Listing<T, never, never>);
+  }
+
+  /** The page after `page`, or `undefined` after the last. */
+  async next<T>(page: Page<T>): Promise<Page<T> | undefined> {
+    return page.cursor === undefined ? undefined : readPage(this.t, page.listing.after(page.cursor));
+  }
+
+  /** Every item of the listing, a page at a time, to the end; a page that cannot be read throws. `oneState`
+   *  of the answer says whether everything read came from one state. */
+  all<T, B, C>(listing: Listing<T, B, C>): Walk<T> {
+    const first = (): Promise<Page<T>> => this.list(listing);
+    const after = (p: Page<T>): Promise<Page<T> | undefined> => this.next(p);
+    const state = { oneState: true };
+    const items = async function* (): AsyncGenerator<T, void, undefined> {
+      for (let page: Page<T> | undefined = await first(); page; page = await after(page)) {
+        state.oneState &&= page.oneState;
+        yield* page.items;
+      }
+    };
+    return Object.defineProperty(items(), "oneState", { get: () => state.oneState }) as Walk<T>;
+  }
+
+  /** The nodes the field of `include` names in the items of `page`, each read once
+   *  (`POST /v1/aggregates:batchGet`, 100 in a request), at the page's version when the profile says
+   *  `as_of allowed` (spec sdk-dsl.md 3.7). */
+  async include<T, R>(page: Page<T>, include: Include<T, R>): Promise<Included<T, R>> {
+    const texts = [...new Set(page.items.map((m) => include.ref(m)).filter((t): t is string => !!t))];
+    const { spec, options } = page.listing;
+    const pinned = spec.stateAllowed || options.snapshot === "required";
+    const targets = new Map<string, R>();
+    const failed = new Map<string, OliviaDbError>();
+    for (let i = 0; i < texts.length; i += 100) {
+      const chunk = texts.slice(i, i + 100);
+      const body: Record<string, unknown> = { paths: chunk.map((t) => include.path(t)) };
+      if (pinned) body.as_of = page.version.toString();
+      const v = (await this.t.batchGet(body)) as {
+        results?: { status?: unknown; node?: unknown; error?: unknown }[];
+      };
+      if (!Array.isArray(v.results) || v.results.length !== chunk.length)
+        throw new DecodeError(`batchGet: ${JSON.stringify(v)} for ${chunk.length} paths`);
+      v.results.forEach((r, j) => {
+        if (r.status === 200) {
+          targets.set(chunk[j], include.read.fromWire(r.node));
+          return;
+        }
+        const error = OliviaDbError.of(Number(r.status), (r.error ?? {}) as Record<string, unknown>);
+        if (options.snapshot === "required" && !spec.stateAllowed) throw error;
+        failed.set(chunk[j], error);
+      });
+    }
+    const oneState = page.oneState && (spec.stateAllowed || texts.length === 0);
+    return new Included(page, targets, failed, oneState);
+  }
+
+  async send(txn: Txn2): Promise<Written2> {
+    if (txn[OPS].length === 0) throw new DecodeError("a transaction has no operation to send");
+    const body: Record<string, unknown> = { ops: txn[OPS] };
+    if (txn.idempotencyKey !== undefined) body.idempotency_key = txn.idempotencyKey;
+    if (txn.txnId !== undefined) body.txn_id = txn.txnId;
+    try {
+      return new Written2(await this.t.txn(body));
+    } catch (e) {
+      if (e instanceof ConditionFailedError) {
+        const { op_index, phase, condition } = e.problem as {
+          op_index?: unknown;
+          phase?: unknown;
+          condition?: unknown;
+        };
+        const list = txn[OPS][Number(op_index)]?.[String(phase)];
+        if (Array.isArray(list)) e.failedCondition = list[Number(condition)] as Condition | undefined;
+      }
+      throw e;
+    }
+  }
+
+  /** What became of the write with this transaction handle: `state` `committed`, `refused` or `never`
+   *  (`OliviaDbClient.outcome`). `never` closes the handle. */
+  outcome(txnId: string): Promise<Outcome> {
+    if (!this.t.outcome) throw new DecodeError("outcome: this transport has no transaction handles");
+    return this.t.outcome(txnId);
+  }
+
+  /** The stored result of the transaction sent under `idempotencyKey`, without writing (spec `schema.md`
+   *  6.4): `null` when no request with the key has committed, so sending it is safe; `ConflictError` (409
+   *  `in-progress`, retryable) while one is running. Ask before building a transaction from data you read.
+   *  Needs a server of 0.7 or later: an older one is `NotSupportedError`. */
+  async txnResult(idempotencyKey: string): Promise<Written2 | null> {
+    const v = await storedResult((body) => this.t.txn(body), idempotencyKey);
+    return v === null ? null : new Written2(v);
+  }
+
+  /** `build` collects operations on a new `Txn2`; they are sent once, as one transaction. */
+  async transaction(
+    build: (t: Txn2) => unknown,
+    o: { idempotencyKey?: string; txnId?: string } = {},
+  ): Promise<Written2> {
+    return this.runTxn(build, { ...o, retries: 0 });
+  }
+
+  /**
+   * `transaction` that runs `f` again after a 412 for a version this run read itself (`t.read`,
+   * `t.updateChecked`, or `t.peek` with its version given to `t.unchangedSince`), at most `retries` times
+   * (default 3; with a `txnId` it runs once: a handle names one request). A stale version the caller gave, or
+   * one read outside `t`, and a failed `check` or condition are thrown at once.
+   *
+   * **`f` may run more than once**, each time with a new `Txn2` (`t.attempt` is the number of the run): it
+   * must not do anything that cannot be repeated; do that after `runTxn` returns.
+   */
+  async runTxn(
+    f: (t: Txn2) => unknown,
+    o: { retries?: number; idempotencyKey?: string; txnId?: string } = {},
+  ): Promise<Written2> {
+    const retries = o.txnId !== undefined ? 0 : (o.retries ?? TXN_RETRIES);
+    if (!Number.isInteger(retries) || retries < 0)
+      throw new RangeError("runTxn: retries must be a non-negative integer");
+    let last: OliviaDbError | undefined;
+    let refused: string | undefined;
+    for (let i = 0; i <= retries; i++) {
+      if (i > 0) {
+        // A random pause, so that writers of one record do not push each other out (spec sdk-dsl.md 3).
+        const ms = 1 + Math.floor(Math.random() * Math.min(10 << Math.min(i, 5), 200));
+        await new Promise((done) => setTimeout(done, ms));
+      }
+      const t = new Txn2(this, i + 1);
+      t.idempotencyKey = o.idempotencyKey;
+      t.txnId = o.txnId;
+      try {
+        await f(t);
+        if (t.pending > 0)
+          throw new DecodeError(
+            "the transaction function returned while an operation was still running (a missing `await` on `t.updateChecked(...)`?): nothing was sent",
+          );
+        // The request that was just refused cannot succeed (OliviaDB/oliviadb#262).
+        if (last !== undefined && JSON.stringify(t[OPS]) === refused) throw last;
+        return await this.send(t);
+      } catch (e) {
+        if (
+          e === last ||
+          !(e instanceof OliviaDbError && e.status === 412) ||
+          e instanceof ConditionFailedError ||
+          (e.problem as { field?: unknown }).field !== undefined ||
+          !t.mayRunAgain(e)
+        )
+          throw e;
+        last = e;
+        refused = JSON.stringify(t[OPS]);
+      }
+    }
+    // Reached only after a 412 that was to be retried.
+    throw last as OliviaDbError;
+  }
+
+  /** One insert; with `returning` a read class, `value` of the answer is the node as that type. */
+  insert<D, T = unknown>(
+    draft: D,
+    toFields: (d: D) => Record<string, unknown>,
+    keys: Target<CanInsert>,
+    o: { idempotencyKey?: string; txnId?: string; returning?: ReadOf<T> } = {},
+  ): Promise<{ written: Written2; value: T | undefined }> {
+    return this.one((t) => t.insert(draft, toFields, keys, o.returning), o.idempotencyKey, o.txnId);
+  }
+
+  /** One insert of a node whose last key part the server assigns (`Txn2.insertAuto`). */
+  insertAuto<D, T = unknown>(
+    draft: D,
+    toFields: (d: D) => Record<string, unknown>,
+    type: { readonly tpath: string; readonly names: readonly string[] } & CanInsert,
+    parents: NodeKey[],
+    o: { idempotencyKey?: string; txnId?: string; returning?: ReadOf<T> } = {},
+  ): Promise<{ written: Written2; value: T | undefined }> {
+    return this.one((t) => t.insertAuto(draft, toFields, type, parents, o.returning), o.idempotencyKey, o.txnId);
+  }
+
+  /** One `put` (`Txn2.put`). */
+  put<D, T = unknown>(
+    draft: D,
+    toFields: (d: D) => Record<string, unknown>,
+    keys: Target<CanPut>,
+    g: Guards<T> & { idempotencyKey?: string; txnId?: string } = {},
+  ): Promise<{ written: Written2; value: T | undefined }> {
+    return this.one((t) => t.put(draft, toFields, keys, g), g.idempotencyKey, g.txnId);
+  }
+
+  private async one<T>(
+    op: (t: Txn2) => Handle<T> | undefined,
+    idempotencyKey: string | undefined,
+    txnId: string | undefined,
+  ): Promise<{ written: Written2; value: T | undefined }> {
+    let h: Handle<T> | undefined;
+    const written = await this.transaction(
+      (t) => {
+        h = op(t);
+      },
+      { idempotencyKey, txnId },
+    );
+    return { written, value: h ? written.get(h) : undefined };
+  }
+
+  /** One update; with `returning` a read class, `value` of the answer is the node as that type. */
+  async update<P, T = unknown>(
+    patch: P,
+    toFields: PatchCodec<P>,
+    keys: Target<CanUpdate>,
+    g: Guards<T> & { idempotencyKey?: string; txnId?: string } = {},
+  ): Promise<{ written: Written2; value: T | undefined }> {
+    let h: Handle<T> | undefined;
+    const written = await this.transaction(
+      (t) => {
+        h = t.update(patch, toFields, keys, g);
+      },
+      { idempotencyKey: g.idempotencyKey, txnId: g.txnId },
+    );
+    return { written, value: h ? written.get(h) : undefined };
+  }
+
+  delete(
+    keys: Target<CanDelete>,
+    g: Guards<unknown> & { ifExists?: boolean; idempotencyKey?: string; txnId?: string } = {},
+  ): Promise<Written2> {
+    return this.transaction((t) => t.delete(keys, g), { idempotencyKey: g.idempotencyKey, txnId: g.txnId });
+  }
+
+  /** Several nodes in one request and one snapshot (`POST /v1/aggregates:batchGet`), at most 100: each node is
+   *  named by its keys, and one that is not there or not granted fails alone. */
+  async getMany<T>(read: ReadOf<T>, nodes: NodeKey[][]): Promise<BatchAnswer<T>> {
+    const paths = nodes.map((k) => nodePath(...k));
+    const v = (await this.t.batchGet({ paths })) as {
+      version?: unknown;
+      results?: { status?: unknown; node?: unknown; error?: unknown }[];
+    };
+    if (!Array.isArray(v.results) || v.results.length !== paths.length)
+      throw new DecodeError(`batchGet: ${JSON.stringify(v)} for ${paths.length} paths`);
+    const items = v.results.map((r, i) =>
+      r.status === 200
+        ? { path: paths[i], value: read.fromWire(r.node), error: undefined }
+        : {
+            path: paths[i],
+            value: undefined,
+            error: OliviaDbError.of(Number(r.status), (r.error ?? {}) as Record<string, unknown>),
+          },
+    );
+    return { items, version: Version.parse(String(v.version)) };
+  }
+
+  /** Every hit of an index's key (`GET /v1/lookup/{index}`; the pages are followed to the end): `key` has the text
+   *  of each key value, not encoded. `find` asks by the fields and lets the server choose the index. */
+  async lookup<T>(read: ReadOf<T>, index: string, key: string[]): Promise<FindHit<T>[]> {
+    const hits = await this.t.lookup(index, key.map(encodeKeyPart).join(","));
+    return hits.map((h) => ({
+      path: h.path,
+      record: h.record,
+      root: h.root === undefined ? undefined : read.fromWire(h.root),
+    }));
+  }
+
+  /** Ranked text search over an aggregate (`POST /v1/search/{aggregate}`): at most `limit` roots, within `budget`
+   *  tokens. */
+  async search<T>(
+    read: ReadOf<T>,
+    aggregate: string,
+    query: string,
+    o: { limit?: number; budget?: number } = {},
+  ): Promise<Scored<T>[]> {
+    const body: Record<string, unknown> = { query };
+    if (o.limit !== undefined) body.limit = o.limit;
+    if (o.budget !== undefined) body.budget = o.budget;
+    const hits = await this.t.search(aggregate, body);
+    return hits.map(([node, score]) => ({ score, value: read.fromWire(node) }));
+  }
+
+  /** The nodes of a vector index nearest to a text (the server embeds it with the index's model) or to a vector
+   *  (`POST /v1/vector-search/{index}`), at most `limit` (the server's default is 10). */
+  async vectorSearch<T>(
+    read: ReadOf<T>,
+    index: string,
+    near: string | readonly number[],
+    o: { limit?: number } = {},
+  ): Promise<Scored<T>[]> {
+    const body: Record<string, unknown> = typeof near === "string" ? { query: near } : { vector: [...near] };
+    if (o.limit !== undefined) body.limit = o.limit;
+    const v = (await this.t.vectorSearch(index, body)) as { results?: { score?: unknown }[] };
+    if (!Array.isArray(v.results)) throw new DecodeError("vector search: no results");
+    return v.results.map((h) => ({ score: Number(h.score ?? 0), value: read.fromWire(h) }));
+  }
+
+  /** One page of a `find` (`GET /v1/find/{type}`): the hits and `next`. */
+  async find<T>(f: Find<T>, o: { limit?: number; after?: string } = {}): Promise<FindAnswer<T>> {
+    const params: Record<string, string> = {};
+    if (o.limit !== undefined) params.limit = String(o.limit);
+    if (o.after !== undefined) params.after = o.after;
+    return f.answer(await this.t.find(f.typePath, [...f.by], [...f.key], params));
+  }
+}
+
+brandErrors({ AttemptFailed, RetryError });

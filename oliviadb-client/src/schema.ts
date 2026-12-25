@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { brandErrors } from "./brand.ts";
 
 /**
  * Code-first schemas: a builder whose result is the `.olv` schema text (docs/schema-language.md).
@@ -10,17 +11,17 @@
  *
  * const Account = child("Account", {
  *   key: [k("number", t.string(20))], unique: true,
- *   fields: { currency: f(1, t.string(3)), balance: f(2, t.decimal(18, 2)) },
+ *   fields: { currency: f(t.string(3)), balance: f(t.decimal(18, 2)) },
  * });
  * const Customer = aggregate("Customer", {
  *   key: [k("id", t.string(12))],
- *   fields: { name: f(1, t.string(80), { pii: "name", label: "Full name" }) },
+ *   fields: { name: f(t.string(80), { pii: "name", label: "Full name" }) },
  *   children: [Account],
  * });
  * export default schema("bank", 1, { aggregates: [Customer] });
  * ```
  *
- * Every field number and every size is written by the author: nothing is inferred.
+ * Every size is written by the author. Field numbers are kept in the schema's lock file.
  * Tools: `oliviadb-schema` (schema-tools.ts) emits the text, plans it against the deployed
  * schema and, switched on explicitly and for development only, deploys compatible changes.
  */
@@ -60,10 +61,13 @@ export interface FieldOptions {
   description?: string;
   /** The field may have no value (`optional` in the schema language). A key part cannot be optional. */
   optional?: boolean;
+  /** `renamed from`: the field's former names (needed when its number is not written). */
+  renamedFrom?: string | string[];
 }
 
 export interface Field extends FieldOptions {
-  number: number;
+  /** Left out, `oliviadb` keeps it in the schema's lock file. */
+  number?: number;
   type: string;
 }
 
@@ -73,9 +77,53 @@ export interface KeyPart {
   desc: boolean;
 }
 
-/** A field with its number (its identity, never reused for another type). */
-export function f(number: number, type: string, options: FieldOptions = {}): Field {
-  return { number, type, ...options };
+/** A schema definition is invalid (duplicate field number, unknown type, stray index target, etc.). */
+export class SchemaError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SchemaError";
+  }
+}
+
+const SCALAR_TYPES = new Set([
+  "text",
+  "int8",
+  "int16",
+  "int32",
+  "int64",
+  "uint8",
+  "uint16",
+  "uint32",
+  "uint64",
+  "date",
+  "timestamp",
+  "bool",
+  "float64",
+]);
+
+function validateType(where: string, ty: string): void {
+  const s = ty.trim();
+  if (SCALAR_TYPES.has(s)) return;
+  if (/^string\(\s*[1-9]\d*(\s*,\s*[A-Za-z0-9_.-]+)?\s*\)$/.test(s)) return;
+  if (/^bytes\(\s*[1-9]\d*\s*\)$/.test(s)) return;
+  if (/^decimal\(\s*[1-9]\d*(\s*,\s*\d+)?\s*\)$/.test(s)) return;
+  if (/^enum\s*\{[\s\S]+\}$/.test(s)) return;
+  if (/^ref\s+\S+/.test(s)) return;
+  throw new SchemaError(`${where}: unknown or malformed schema type "${ty}"`);
+}
+
+/** A field: `f(type)`, its number kept in the schema's lock file, or `f(number, type)` with the
+ *  number written (its identity, never reused for another type). */
+export function f(type: string, options?: FieldOptions): Field;
+export function f(number: number, type: string, options?: FieldOptions): Field;
+export function f(a: number | string, b?: string | FieldOptions, c: FieldOptions = {}): Field {
+  if (typeof a === "number") {
+    if (!Number.isInteger(a) || a < 1) {
+      throw new SchemaError(`field number must be a positive integer, got ${a}`);
+    }
+    return { number: a, type: b as string, ...c };
+  }
+  return { type: a, ...(b as FieldOptions | undefined) };
 }
 
 /** A key part; `desc` sorts it newest first. */
@@ -87,6 +135,8 @@ export interface NodeOptions {
   key?: KeyPart[];
   fields?: Record<string, Field>;
   children?: Node[];
+  /** `removed NAME`: fields gone on purpose (needed when the same change adds a field). */
+  removed?: string[];
 }
 
 export interface AggregateOptions extends NodeOptions {
@@ -149,7 +199,8 @@ export interface Schema {
 }
 
 function quote(s: string): string {
-  return `"${s.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
+  const escaped = s.replaceAll("\\", "\\\\").replaceAll('"', '\\"');
+  return `"${escaped.replaceAll("\n", "\\n").replaceAll("\t", "\\t")}"`;
 }
 
 function ident(s: string): string {
@@ -170,25 +221,48 @@ function path(n: Node, roots: Node[]): string {
     const p = walk(r, "");
     if (p) return p;
   }
-  throw new Error(`index on ${n.name}: not a type of this schema`);
+  throw new SchemaError(`index on ${n.name}: not a type of this schema`);
 }
 
 function emit(n: Node, ind: string, out: string[]): void {
   const o = n.options;
-  const keys = (o.key ?? []).map((p) => `${ident(p.name)}: ${p.type}${p.desc ? " desc" : ""}`);
+  const keyNames = new Set<string>();
+  const keys = (o.key ?? []).map((p) => {
+    if (keyNames.has(p.name)) {
+      throw new SchemaError(`${n.name}: duplicate key part ${p.name}`);
+    }
+    keyNames.add(p.name);
+    validateType(`${n.name}.${p.name}`, p.type);
+    return `${ident(p.name)}: ${p.type}${p.desc ? " desc" : ""}`;
+  });
   if (n.kind === "aggregate") {
     out.push(`aggregate ${ident(n.name)}${o.root ? ` root ${ident(o.root)}` : ""} {`);
     if (keys.length) out.push(`${ind}  key ${keys.join(", ")}${o.duplicate ? " duplicate" : ""}`);
     else if (o.ordered) out.push(`${ind}  ordered`);
-    if (o.subject) out.push(`${ind}  subject ${o.subject}`);
     if (o.history) out.push(`${ind}  history ${o.history}`);
+    if (o.subject) out.push(`${ind}  subject ${ident(o.subject)}`);
   } else if (keys.length) {
     out.push(`${ind}child ${ident(n.name)} [${keys.join(", ")}] ${o.unique ? "unique" : "duplicate"} {`);
   } else {
     out.push(`${ind}child ${ident(n.name)}${o.ordered ? " ordered" : ""} {`);
   }
+  for (const name of o.removed ?? []) out.push(`${ind}  removed ${ident(name)}`);
+  const numbers = new Set<number>();
   for (const [name, fl] of Object.entries(o.fields ?? {})) {
-    let line = `${ind}  ${fl.number} ${ident(name)}: ${fl.type}${fl.optional ? " optional" : ""}`;
+    if (fl.number !== undefined) {
+      if (!Number.isInteger(fl.number) || fl.number < 1) {
+        throw new SchemaError(`${n.name}.${name}: field number must be a positive integer, got ${fl.number}`);
+      }
+      if (numbers.has(fl.number)) {
+        throw new SchemaError(`${n.name}: field number ${fl.number} used twice`);
+      }
+      numbers.add(fl.number);
+    }
+    validateType(`${n.name}.${name}`, fl.type);
+    const number = fl.number === undefined ? "" : `${fl.number} `;
+    let line = `${ind}  ${number}${ident(name)}: ${fl.type}`;
+    for (const old of [fl.renamedFrom ?? []].flat()) line += ` renamed from ${ident(old)}`;
+    if (fl.optional) line += " optional";
     if (fl.pii) line += fl.pii === true ? " pii" : ` pii(${fl.pii})`;
     if (fl.label) line += ` ${quote(fl.label)}`;
     if (fl.description) line += ` description ${quote(fl.description)}`;
@@ -226,10 +300,17 @@ export function schema(
       for (const p of profiles) {
         const who = p.service ? ` for service ${quote(p.service)}` : p.agent ? ` for agent ${quote(p.agent)}` : "";
         out.push("", `profile ${ident(p.name)}${who} {`);
-        for (const s of [...(p.settings ?? []), ...p.grants]) out.push(`  ${s}`);
+        const settings = p.settings ?? [];
+        const hasConsistency = settings.some((s) => s.trimStart().startsWith("consistency "));
+        const hasTxn = settings.some((s) => s.trimStart().startsWith("txn scope "));
+        if (!hasConsistency) out.push("  consistency strong");
+        if (!hasTxn) out.push("  txn scope aggregate");
+        for (const s of [...settings, ...p.grants]) out.push(`  ${s}`);
         out.push("}");
       }
       return `${out.join("\n")}\n`;
     },
   };
 }
+
+brandErrors({ SchemaError });

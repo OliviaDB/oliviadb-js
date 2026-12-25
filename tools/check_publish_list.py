@@ -29,4 +29,11 @@ for loop in loops:
     if missing:
         print(f"release.yml: the npm publish loop misses {', '.join(missing)}", file=sys.stderr)
         bad = 1
+# `npm pack` in the release workflow builds only what a `prepack` script builds: without one a package
+# that ships dist/ is packed empty (n8n-nodes-oliviadb before 0.7.0 was released).
+for w in published:
+    manifest = json.loads((root / w / "package.json").read_text())
+    if "dist" in manifest.get("files", []) and "prepack" not in manifest.get("scripts", {}):
+        print(f"{w}/package.json: ships dist/ and has no prepack script", file=sys.stderr)
+        bad = 1
 sys.exit(bad)

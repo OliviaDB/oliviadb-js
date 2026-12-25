@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbClient, OliviaDbError } from "../src/index.ts";
 import { CollPath, Db, NodePath, Path, RequestRefusedError, V } from "../src/dsl.ts";
+import { noTxnIds } from "./no-txn-ids.ts";
 
 const shelf = {
   type: "Shelf",
@@ -33,7 +34,9 @@ function fixture(status = 200) {
       headers: { "content-type": status === 200 ? "application/json" : "application/problem+json" },
     });
   };
-  const db = new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
+  const db = new Db(
+    new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch: noTxnIds(fetch), retries: 0 }),
+  );
   return { db, sent };
 }
 
@@ -68,16 +71,16 @@ test("retries are configuration and the attempt is exposed (#351)", async () => 
     db.txn(
       (t) => {
         seen.push(t.attempt);
-        // a version read by the function changes with the attempt: a caller's own version would
-        // rebuild the refused request, which is not sent again (#262)
+        // the run did not read this version, so it is not run again (#351; test/txn-reads.test.ts
+        // has the runs after a refused read)
         t.unchangedSince({ type: shelf, path: Path.root("Shelf").key("a") }, BigInt(t.attempt));
       },
       { retries: 1 },
     ),
     OliviaDbError,
   );
-  assert.deepEqual(seen, [1, 2]);
-  assert.equal(sent.length, 2);
+  assert.deepEqual(seen, [1]);
+  assert.equal(sent.length, 1);
   await assert.rejects(
     db.txn(() => {}, { retries: -1 }),
     RangeError,

@@ -59,6 +59,7 @@ jobs:
           npm run build --workspaces
           . tools/test-server.sh
           . tools/embedded-lib.sh
+          . tools/dli-node-lib.sh
           npm test --workspaces
 
   typos:

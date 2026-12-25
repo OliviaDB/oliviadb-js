@@ -199,10 +199,14 @@ test("a reconnecting connection survives a killed and restarted server, with gro
   await withServer(undefined, async (s) => {
     const attempts: number[] = [];
     const [host, port] = s.nativeAddr.split(":");
-    const rc = new ReconnectingNativeClient(() => {
-      attempts.push(Date.now());
-      return NativeClient.connectTls(host, Number(port), "token", key, { caFile: process.env.OLIVIADB_CA_FILE });
-    });
+    // One attempt per call: the waits between connects are measured, not the retries.
+    const rc = new ReconnectingNativeClient(
+      () => {
+        attempts.push(Date.now());
+        return NativeClient.connectTls(host, Number(port), "token", key, { caFile: process.env.OLIVIADB_CA_FILE });
+      },
+      { retryForMs: 0, retries: 0 },
+    );
     const events: RequestEvent[] = [];
     rc.observe({ onRequest: (e) => events.push(e) });
     try {
@@ -210,7 +214,7 @@ test("a reconnecting connection survives a killed and restarted server, with gro
       const before = attempts.length;
       await s.kill();
       // While it is down every request fails and each failed connect waits longer than the one
-      // before (50 ms, doubling, at most 2 s: the client's documented back-off).
+      // before (50 ms, doubling, at most 1 s: the client's documented back-off).
       for (let i = 0; attempts.length < before + 5; i++) {
         assert.ok(i < 50, "no connect attempts were made");
         await assert.rejects(rc.get("Shelf/r1"));
@@ -221,7 +225,7 @@ test("a reconnecting connection survives a killed and restarted server, with gro
         .slice(1);
       assert.ok(gaps.length >= 4, String(gaps));
       gaps.forEach((g, i) => {
-        const floor = Math.min(2000, 50 * 2 ** Math.min(i, 5));
+        const floor = Math.min(1000, 50 * 2 ** Math.min(i, 5));
         assert.ok(g + 20 >= floor, `gap ${i} is ${g} ms, expected at least ${floor}: ${JSON.stringify(gaps)}`);
       });
       assert.ok(gaps[3] > gaps[0], `the waits grow: ${JSON.stringify(gaps)}`);

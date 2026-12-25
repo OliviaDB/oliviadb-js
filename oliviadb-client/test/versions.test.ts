@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbClient, asVersion } from "../src/index.ts";
 import { Db, Path, CollPath, V, type CanList } from "../src/dsl.ts";
+import { Version as V2Version } from "../src/v2.ts";
 
 const shelf = {
   type: "Shelf",
@@ -49,4 +50,11 @@ test("asOf sends the version exactly and refuses a number", async () => {
   assert.match(sent[1], new RegExp(`as_of=${V1}`));
   await assert.rejects(db.list(coll, { asOf: Number(V1) as never }), TypeError);
   assert.equal(sent.length, 2, "nothing was sent for the number");
+});
+
+test("the Version of the version 2 types is accepted where the version 1 client takes a version (#262)", () => {
+  const v = V2Version.parse("117000000000000001");
+  const typed: import("../src/index.ts").Version = v; // checked by `npm run typecheck`
+  assert.equal(asVersion(typed), 117000000000000001n);
+  assert.throws(() => asVersion({ toString: () => "5" }), RangeError);
 });

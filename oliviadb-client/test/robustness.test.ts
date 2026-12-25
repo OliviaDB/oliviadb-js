@@ -35,7 +35,11 @@ async function node(h: Handler): Promise<{ url: string; seen: () => number; clos
   let n = 0;
   const srv = http.createServer((req, res) => {
     req.resume();
-    req.on("end", () => h(n++, req, res));
+    req.on("end", () => {
+      // Asked once before the first write (txnid.test.ts): not one of the requests counted.
+      if (req.url === "/v1/capabilities") return json(res, 200, { features: [], limits: {} });
+      h(n++, req, res);
+    });
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
   const port = (srv.address() as net.AddressInfo).port;
@@ -567,7 +571,8 @@ test("native: a refusal without retryable is thrown, one marked retryable goes a
         throw new UnavailableError(503, { type: "unavailable", detail: "refused", retryable });
       },
     } as unknown as NativeClient;
-    const rc = new ReconnectingNativeClient(async () => ended);
+    // One resend is all the policy allows here: by default a retryable refusal goes again for 15 s.
+    const rc = new ReconnectingNativeClient(async () => ended, { retries: 1, retryForMs: 0 });
     await assert.rejects(rc.write("POST", "Shelf/x", {}), UnavailableError);
     assert.equal(sent, want, `retryable ${retryable}`);
     rc.close();

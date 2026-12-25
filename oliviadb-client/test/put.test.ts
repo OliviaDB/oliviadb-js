@@ -6,6 +6,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbClient } from "../src/index.ts";
 import { Db, Path, V, type CanPut } from "../src/dsl.ts";
+import { noTxnIds } from "./no-txn-ids.ts";
 
 const shelf = {
   type: "Shelf",
@@ -30,7 +31,10 @@ function fixture(did: string[]) {
       headers: { "content-type": "application/json" },
     });
   };
-  return { db: new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 })), sent };
+  return {
+    db: new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch: noTxnIds(fetch), retries: 0 })),
+    sent,
+  };
 }
 
 const coll = { type: shelf, path: Path.root("Shelf") } as unknown as CanPut<unknown, { id: string; count: number }>;
@@ -111,7 +115,9 @@ test("a write whose results were left out says so", async () => {
       status: 200,
       headers: { "content-type": "application/json" },
     });
-  const db = new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
+  const db = new Db(
+    new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch: noTxnIds(fetch), retries: 0 }),
+  );
   const w = await db.put(coll, { id: "a", count: 3 });
   assert.equal(w.resultsOmitted, true);
   assert.deepEqual(w.ops, []);
@@ -123,7 +129,9 @@ test("a write whose results were left out says so", async () => {
 // values; operations and paths stay, and nothing is sent again.
 test("a replay after an erasure is a success without values", async () => {
   let calls = 0;
-  const fetch: typeof globalThis.fetch = async () => {
+  const fetch: typeof globalThis.fetch = async (url) => {
+    // The client asks once what the server can do before its first write without a key.
+    if (new Request(url).url.endsWith("/v1/capabilities")) return new Response('{"features":[]}', { status: 200 });
     calls += 1;
     const body = {
       version: 9,

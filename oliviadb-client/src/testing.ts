@@ -3,7 +3,7 @@
  * An OliviaDB server in a Docker container for tests, with Node's own modules and the `docker`
  * command (no dependency). Import it from `@olivia-db/client/testing`.
  *
- *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.13", { schema: "ledger.olv" });
+ *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", { schema: "ledger.olv" });
  *     db.addKey("teller");
  *     db.addKey("support", { attrs: { branch: "B1" } });
  *     await db.start();
@@ -35,7 +35,7 @@ import {
 } from "node:fs";
 import https from "node:https";
 import net from "node:net";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { sendBatch } from "./batching.ts";
 import { OliviaDbClient } from "./index.ts";
@@ -44,6 +44,59 @@ import { NativeClient } from "./native.ts";
 
 const HTTP_PORT = 8443;
 const NATIVE_PORT = 7655;
+/** Label attached to every container created by {@link OliviaDbContainer} (OliviaDB/oliviadb#956).
+ *  Reaping only ever inspects containers carrying this label. */
+export const CONTAINER_LABEL = "org.olivia-db.testing";
+/** `<host>/<pid>-<hex>`: a PID is looked up only on the host that wrote it, since one Docker daemon
+ *  may serve several. */
+const SESSION_LABEL = `${hostname()}/${process.pid}-${randomBytes(4).toString("hex")}`;
+const activeContainers = new Set<string>();
+let exitHookRegistered = false;
+
+function ensureExitHook(): void {
+  if (exitHookRegistered) return;
+  exitHookRegistered = true;
+  process.on("exit", () => {
+    for (const cid of activeContainers) {
+      spawnSync("docker", ["rm", "-f", "-v", cid], { stdio: "ignore" });
+    }
+    activeContainers.clear();
+  });
+}
+
+function pidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return (e as NodeJS.ErrnoException).code === "EPERM";
+  }
+}
+
+/** Removes containers carrying `org.olivia-db.testing=<host>/<pid>-<hex>` of this host whose
+ *  owning test process is no longer alive. Containers without that label are never touched. */
+export function reapDeadContainers(): string[] {
+  const r = docker(
+    ["ps", "-a", "--filter", `label=${CONTAINER_LABEL}`, "--format", `{{.ID}}\t{{.Label "${CONTAINER_LABEL}"}}`],
+    false,
+  );
+  if (r.status !== 0) return [];
+  const removed: string[] = [];
+  for (const line of r.stdout.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const [cid, val] = trimmed.split("\t");
+    if (!cid || !val) continue;
+    const m = /^(.*)\/(\d+)-[0-9a-f]+$/.exec(val);
+    if (!m || m[1] !== hostname()) continue;
+    const ownerPid = Number(m[2]);
+    if (ownerPid === process.pid || pidAlive(ownerPid)) continue;
+    const rm = docker(["rm", "-f", "-v", cid], false);
+    if (rm.status === 0) removed.push(cid);
+  }
+  return removed;
+}
 
 const JWT_ISSUER = "oliviadb-test";
 const JWT_AUDIENCE = "oliviadb-test";
@@ -294,6 +347,7 @@ export class OliviaDbContainer {
   createArgs(http: number, native: number): string[] {
     return [
       "create", "--entrypoint", "/usr/bin/tini", "--no-healthcheck",
+      "--label", `${CONTAINER_LABEL}=${SESSION_LABEL}`,
       ...(this.containerName === undefined ? [] : ["--name", this.containerName]),
       "-p", `127.0.0.1:${http}:${HTTP_PORT}`,
       "-p", `127.0.0.1:${native}:${NATIVE_PORT}`,
@@ -343,6 +397,8 @@ export class OliviaDbContainer {
 
   async start(): Promise<this> {
     if (this.keys.length === 0) throw new Error("OliviaDbContainer: give at least one key with addKey");
+    reapDeadContainers();
+    ensureExitHook();
     if (this.fixedPorts !== undefined) {
       this.httpPort = this.fixedPorts.http;
       this.nativePort_ = this.fixedPorts.native;
@@ -351,6 +407,7 @@ export class OliviaDbContainer {
       this.nativePort_ = await freePort(this.range?.from, this.range?.to, this.httpPort);
     }
     this.id = docker(this.createArgs(this.httpPort, this.nativePort_)).stdout.trim();
+    activeContainers.add(this.id);
     try {
       this.put();
       docker(["start", this.id]);
@@ -420,6 +477,7 @@ export class OliviaDbContainer {
 
   stop(): void {
     if (this.id !== undefined) {
+      activeContainers.delete(this.id);
       docker(["rm", "-f", "-v", this.id], false);
       this.id = undefined;
     }

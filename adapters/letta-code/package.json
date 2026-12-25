@@ -1,0 +1,41 @@
+{
+  "name": "@olivia-db/letta-code",
+  "version": "0.7.0",
+  "description": "Letta Code mod: archival memory in OliviaDB",
+  "license": "Apache-2.0",
+  "homepage": "https://olivia-db.com/",
+  "bugs": {
+    "url": "https://github.com/OliviaDB/oliviadb/issues"
+  },
+  "type": "module",
+  "keywords": [
+    "letta-package",
+    "letta-mod"
+  ],
+  "files": [
+    "src",
+    "README.md"
+  ],
+  "letta": {
+    "manifestVersion": 1,
+    "mods": [
+      "src/index.ts"
+    ],
+    "capabilities": [
+      "tools"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OliviaDB/oliviadb-js.git",
+    "directory": "adapters/letta-code"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p .",
+    "test": "node --test --test-force-exit test/*.test.ts"
+  }
+}

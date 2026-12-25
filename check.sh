@@ -7,8 +7,30 @@
 # at ../oliviadb), and the npm packages' contents.
 set -eu
 cd "$(dirname "$0")"
+# OLIVIADB_REQUIRE_LIVE=1 (the runs before a push and before a release): a test that is skipped for
+# want of a server, an image or a library makes the run red. tools/allowed-skips.txt names the skips
+# that stay, each with its reason; tools/check_skips.py compares the output of this script with it.
+if [ "${OLIVIADB_REQUIRE_LIVE:-}" = 1 ]; then
+  : "${OLIVIADB_IMAGE:?OLIVIADB_REQUIRE_LIVE=1 needs OLIVIADB_IMAGE, an image of OliviaDB built from the core under test}"
+  if [ -z "${OLIVIADB_SKIP_LOG:-}" ]; then
+    python3 -m unittest tools/test_check_skips.py
+    _log=$(mktemp)
+    _rc=$(mktemp)
+    { rc=0; OLIVIADB_SKIP_LOG=$_log sh ./check.sh 2>&1 || rc=$?; echo "$rc" >"$_rc"; } | tee "$_log"
+    rc=$(cat "$_rc")
+    [ "$rc" != 0 ] || python3 tools/check_skips.py "$_log" . || rc=1
+    rm -f "$_log" "$_rc"
+    exit "$rc"
+  fi
+else
+  echo "check.sh: without OLIVIADB_REQUIRE_LIVE=1 a test without its server, image or library is skipped"
+fi
 step() { printf '\n== %s\n' "$*"; }
 step "REUSE compliance"
+# At release preparation (a release-* branch): no CHANGELOG entry of the next trunk was carried into the
+# section being released without its change (tools/check_carried_entries.py).
+python3 -m unittest tools/test_check_carried_entries.py
+case "$(git rev-parse --abbrev-ref HEAD)" in release-*) git fetch -q origin && python3 tools/check_carried_entries.py ;; esac
 if command -v reuse >/dev/null 2>&1; then reuse lint
 elif command -v uvx >/dev/null 2>&1; then uvx --from 'reuse[charset-normalizer]' reuse lint
 else echo "reuse not installed: skipped here (CI runs it)"; fi
@@ -20,20 +42,23 @@ step typecheck
 npm run -s typecheck --workspaces
 npx tsc -p examples
 step lint
+python3 -m unittest tools/test_check_large_files.py
+python3 tools/check_large_files.py
 python3 tools/check_publish_list.py  # every package is published by the release
 npx eslint .
 npx prettier --check .
 step "live server"
-python3 -m unittest tools/test_free_port.py tools/test_spawn_server.py  # the test server's port (tools/free_port.py)
+python3 -m unittest tools/test_free_port.py tools/test_spawn_server.py tools/test_npm_publisher_check.py tools/test_release_guard.py  # the test server's port (tools/free_port.py)
 . tools/test-server.sh
 . tools/embedded-lib.sh
+. tools/dli-node-lib.sh
 step tests
 npm test --workspaces
 step "native example"
 node examples/native-shelf.ts
 step packages
 # Each package ships its built code, declarations and sources, nothing else.
-for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph adapters/mastra; do
+for w in oliviadb-client oliviadb-embedded oliviadb-dli adapters/ai-sdk adapters/langgraph adapters/mastra; do
   files=$(cd "$w" && npm pack --dry-run --json 2>/dev/null | python3 -c 'import json,sys; print(" ".join(sorted(f["path"] for f in json.load(sys.stdin)[0]["files"])))')
   for f in $files; do
     case "$f" in dist/*|src/*|native/*|package.json|README.md|LICENSE|NOTICE|THIRD_PARTY.md) ;; *) echo "package $w ships $f"; exit 1 ;; esac

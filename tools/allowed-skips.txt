@@ -1,0 +1,3 @@
+# SPDX-License-Identifier: Apache-2.0
+# Skips that stay with OLIVIADB_REQUIRE_LIVE=1 (tools/check_skips.py): a pattern over the test's name, two
+# spaces, # and the reason.

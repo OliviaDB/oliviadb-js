@@ -7,6 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbClient } from "../src/index.ts";
 import { Db, Decimal, Instant, Path, PlainDate, V, type CanGet, type CanList, type CanUpdate } from "../src/dsl.ts";
+import { noTxnIds } from "./no-txn-ids.ts";
 
 const account = {
   type: "Account",
@@ -48,7 +49,9 @@ function fixture(listPages: object[] = []) {
       };
     return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
   };
-  const db = new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
+  const db = new Db(
+    new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch: noTxnIds(fetch), retries: 0 }),
+  );
   const node = { type: account, path: Path.root("Account").key("a") } as unknown as CanGet<{
     number: string;
     balance: bigint;
@@ -189,5 +192,10 @@ test("#341: impossible timestamps and decimal scales are refused", () => {
   assert.equal(Instant.parse("2026-01-01T23:59:59Z").toString(), "2026-01-01T23:59:59.000000Z");
   assert.throws(() => new Decimal(5n, -2), RangeError);
   assert.throws(() => new Decimal(5n, 1.5), RangeError);
+  assert.throws(() => new Decimal(5n, 64), RangeError);
+  assert.throws(() => Decimal.parse(`0.${"0".repeat(63)}1`), RangeError);
   assert.equal(new Decimal(5n, 2).toString(), "0.05");
+  assert.equal(Instant.fromDate(new Date("2026-12-16T10:00:00.123Z")).toString(), "2026-12-16T10:00:00.123000Z");
+  assert.throws(() => Instant.fromDate(new Date(Number.NaN)), RangeError);
+  assert.ok(Instant.now().micros > 1_700_000_000_000_000n);
 });

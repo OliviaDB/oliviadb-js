@@ -129,7 +129,9 @@ test("defaultTtl: an item put with the store's TTL expires", { skip }, async () 
 });
 
 test("getNextVersion: strings that sort as numbers and differ between forks; integers stay integers (OliviaDB/oliviadb#545)", () => {
-  const s = new OliviaDBSaver(client(), { root: ["lgjs", "unused"] });
+  // getNextVersion sends nothing: a client that needs no server.
+  const offline = new OliviaDbClient({ baseUrl: "http://127.0.0.1:9", apiKey: "unused" });
+  const s = new OliviaDBSaver(offline, { root: ["lgjs", "unused"] });
   const a = s.getNextVersion(undefined) as unknown as string;
   const b = s.getNextVersion(a as unknown as number) as unknown as string;
   const b2 = s.getNextVersion(a as unknown as number) as unknown as string;

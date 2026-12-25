@@ -1,0 +1,5 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": { "noEmit": true, "verbatimModuleSyntax": false },
+  "include": ["credentials", "nodes", "test"]
+}

@@ -270,3 +270,28 @@ test("a node read leaves the child lists empty and isTree false; a tree read fil
   const cut = decode(SHELF, { ...node, children: { Note: [] }, next: { "Shelf/s/Note": "" } });
   assert.deepEqual([cut.notes, cut.isTree], [[], false]);
 });
+
+// spec/sdk-dsl.md 1: a name under another number is read only when the server has the model's
+// layout; else the schema was numbered in two places (schema.md 4.22).
+test("a name the server numbers differently is refused unless it has the model's layout", () => {
+  const mt = {
+    type: "A",
+    layout: "sha256:model",
+    decl: {},
+    numbered: [
+      [1, "name", "string(8)"],
+      [2, "memo", "string(8)"],
+    ],
+  };
+  const model = mt as unknown as Parameters<typeof adapt>[0];
+  const v = { type: "A", path: "A/1", layout: "sha256:server", fields: { memo: "m", name: "n" } };
+  const server: Array<[number, string, string]> = [
+    [1, "memo", "string(8)"],
+    [2, "name", "string(8)"],
+  ];
+  const layouts = (own: Array<[number, string, string]> | null) => ({
+    fields: (id: string) => (id === "sha256:server" ? server : own),
+  });
+  assert.throws(() => adapt(model, v, layouts(null)), /A\.name: field 1 .* field 2 /);
+  assert.ok(adapt(model, v, layouts([[1, "name", "string(8)"]])));
+});

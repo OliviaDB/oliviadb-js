@@ -12,8 +12,8 @@ import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "nod
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { aggregate, child, f, k, schema, t, type Schema } from "../src/schema.ts";
-import { DEV_DEPLOY_ENV, DeployRefused, deployDev, plan } from "../src/schema-tools.ts";
+import { aggregate, child, f, k, schema, SchemaError, t, type Schema } from "../src/schema.ts";
+import { DEV_DEPLOY_ENV, DeployRefused, deployDev, main as schemaCliMain, plan } from "../src/schema-tools.ts";
 
 const CLI = process.env.OLIVIADB_CLI;
 const SERVER = process.env.OLIVIADB_SERVER_BIN;
@@ -159,7 +159,7 @@ test("plan accepts a compatible change and refuses an incompatible one", { skip 
   assert.match(ok.text, /plan accepted/);
   const wide = write("wide.olv", bank(2).olv().replace("key id: string(12)", "key id: string(20)"));
   const bad = run("schema", "plan", wide, "--against", deployed);
-  assert.equal(bad.status, 2, bad.stdout);
+  assert.equal(bad.status, 3, bad.stdout);
 });
 
 test("the development deploy is off by default and refuses an incompatible change", { skip }, () => {
@@ -250,4 +250,127 @@ test("a server deploys the emitted schema and refuses an incompatible one", { sk
   // A compatible change (a version up) starts.
   const c = await start(dir, bank(2).olv());
   assert.ok(await ready(c), c.log());
+});
+
+test("numbers may be left to the lock file", () => {
+  // schema.md 4.22: `name: type`, `renamed from`, `removed`.
+  const a = aggregate("A", {
+    key: [k("id", t.string(4))],
+    removed: ["memo"],
+    fields: { full: f(t.string(8), { renamedFrom: "name" }), born: f(t.date, { optional: true }) },
+  });
+  assert.equal(
+    schema("s", 1, { aggregates: [a] }).olv(),
+    "schema s version 1\n\naggregate A {\n  key id: string(4)\n  removed memo\n" +
+      "  full: string(8) renamed from name\n  born: date optional\n}\n",
+  );
+});
+
+test("emits the shared conformance fixture in schema fmt layout", () => {
+  const Account = child("Account", {
+    key: [k("number", t.string(20))],
+    unique: true,
+    fields: {
+      balance: f(1, t.decimal(18, 2)),
+      opened: f(2, t.date),
+      updated: f(3, t.timestamp),
+    },
+  });
+  const Customer = aggregate("Customer", {
+    key: [k("id", t.string(12))],
+    history: "7y",
+    subject: "id",
+    fields: {
+      name: f(1, t.string(80), { pii: "name", label: "Full name" }),
+      active: f(2, t.bool),
+      email: f(3, t.string(120), { optional: true }),
+      status: f(4, t.enum({ active: "A", closed: "C" })),
+      Größe: f(5, t.int32),
+    },
+    children: [Account],
+  });
+  const s = schema("conformance", 1, {
+    aggregates: [Customer],
+    indexes: [
+      { name: "customer_by_email", on: Customer, fields: ["email"], unique: true },
+      { name: "account_by_opened", on: Account, fields: ["opened desc"], async: true },
+    ],
+    profiles: [
+      {
+        name: "app",
+        service: "app",
+        grants: ["get Customer/{id}/**", "list Customer limit 50"],
+      },
+    ],
+  });
+  const expected = readFileSync(new URL("./fixtures/conformance.olv", import.meta.url), "utf8");
+  assert.equal(s.olv(), expected);
+  if (CLI) {
+    const file = write("conformance.olv", s.olv());
+    const chk = run("schema", "check", file);
+    assert.equal(chk.status, 0, chk.stdout + chk.stderr);
+    assert.equal(run("schema", "fmt", file).stdout, expected);
+  }
+});
+
+test("builder validates duplicate numbers, fractional numbers, unknown types, and duplicate keys", () => {
+  assert.throws(() => f(2.5, t.int32), SchemaError);
+  assert.throws(() => f(0, t.int32), SchemaError);
+  assert.throws(
+    () =>
+      schema("dup", 1, {
+        aggregates: [
+          aggregate("Dup", {
+            key: [k("id", t.string(4))],
+            fields: { a: f(1, t.string(3)), b: f(1, t.int32) },
+          }),
+        ],
+      }).olv(),
+    /field number 1 used twice/,
+  );
+  assert.throws(
+    () =>
+      schema("badtype", 1, {
+        aggregates: [
+          aggregate("Bad", {
+            key: [k("id", t.string(4))],
+            fields: { x: f(1, "strng(3)") },
+          }),
+        ],
+      }).olv(),
+    /unknown or malformed schema type/,
+  );
+  assert.throws(
+    () =>
+      schema("dupkey", 1, {
+        aggregates: [
+          aggregate("Bad", {
+            key: [k("id", t.string(4)), k("id", t.string(4))],
+          }),
+        ],
+      }).olv(),
+    /duplicate key part id/,
+  );
+});
+
+test("CLI handles --help, -h, unknown flags, model errors, and missing OLIVIADB_CLI cleanly", async () => {
+  assert.equal(await schemaCliMain(["--help"]), 0);
+  assert.equal(await schemaCliMain(["-h"]), 0);
+  assert.equal(await schemaCliMain(["--bogus"]), 2);
+  assert.equal(await schemaCliMain(["-x"]), 2);
+  assert.equal(await schemaCliMain([]), 2);
+  assert.equal(await schemaCliMain([join(tmp, "does-not-exist.ts")]), 1);
+  // Missing OLIVIADB_CLI exits 1 without throwing.
+  const okMod = write(
+    "ok-cli-test.mjs",
+    `export default { name: "x", version: 1, aggregates: [], indexes: [], profiles: [], olv() { return "schema x version 1\\n"; } };\n`,
+  );
+  const prev = process.env.OLIVIADB_CLI;
+  process.env.OLIVIADB_CLI = "/nonexistent/oliviadb-bin";
+  try {
+    assert.equal(await schemaCliMain([okMod, "--plan", write("dep-cli.olv", "schema x version 1\n")]), 1);
+  } finally {
+    if (prev === undefined) delete process.env.OLIVIADB_CLI;
+    else process.env.OLIVIADB_CLI = prev;
+  }
 });

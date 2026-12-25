@@ -1,0 +1,41 @@
+{
+  "name": "@olivia-db/dli",
+  "version": "0.7.0",
+  "description": "OliviaDB's DL/I calls from Node.js: PSBs, SSAs and status codes on a local store or a DL/I server (N-API addon)",
+  "license": "Apache-2.0",
+  "homepage": "https://olivia-db.com/",
+  "bugs": {
+    "url": "https://github.com/OliviaDB/oliviadb/issues"
+  },
+  "type": "module",
+  "main": "dist/index.js",
+  "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "src",
+    "native",
+    "README.md",
+    "THIRD_PARTY.md",
+    "NOTICE"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/OliviaDB/oliviadb-js.git",
+    "directory": "oliviadb-dli"
+  },
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepack": "npm run build",
+    "typecheck": "tsc -p .",
+    "test": "node --test --test-force-exit test/*.test.ts"
+  }
+}

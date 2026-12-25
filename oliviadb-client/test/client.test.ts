@@ -30,7 +30,7 @@ test("errors are problem documents", { skip }, async () => {
     (e: unknown) => e instanceof OliviaDbError && e.status === 401 && !e.retryable,
   );
   const oliviadb = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
-  // A key without the admin profile is refused an admin route (when the server was given
+  // A key without the admin scope is refused an admin route (when the server was given
   // one: a server with a single key, as a Docker image, has none).
   if (process.env.OLIVIADB_API_KEY !== process.env.OLIVIADB_ADMIN_KEY) {
     await assert.rejects(oliviadb.exportSubject("Ann"), (e: unknown) => e instanceof OliviaDbError && e.status === 403);

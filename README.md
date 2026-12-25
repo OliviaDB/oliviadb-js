@@ -28,7 +28,7 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.6.13
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.7.0
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
@@ -121,7 +121,7 @@ at least one of `eq ne gt ge lt le`; a reference or a flag takes `eq`/`ne` only 
 - A write (update, delete) cannot address an ordered child by position (`{ at: n }`): read the
   child and use its ordinal (`{ ord }`).
 
-A change stream waits for the server's acknowledgement: `NativeClient.changesStarted` and `OliviaDbClient.changeStream` resolve after it, and the typed `Db.watchStarted(paths)` (either protocol) has `start` and `startConfirmed`. Against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false) and the stream behaves as before; the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
+A change stream waits for the server's acknowledgement: `NativeClient.changesStarted` and `OliviaDbClient.changeStream` resolve after it, and the typed `Db.watchStarted(paths)` (either protocol) has `start` and `startConfirmed`. Over the native protocol against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false); the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
 
 `db.list`, `listAll` and `pages` take `cursor`, `from` (inclusive start key) and `order: "desc"`. A certificate the client does not trust is an `UnavailableError` (the request did not reach the server, not retryable), not `OutcomeUnknownError`. `Ref.codecOf<T>()` of `@olivia-db/client/v2` is the reference codec typed to its target.
 
@@ -133,6 +133,8 @@ A change stream waits for the server's acknowledgement: `NativeClient.changesSta
 | `adapters/ai-sdk/` | Vercel AI SDK tools |
 | `adapters/langgraph/` | LangGraph.js checkpointer and store (the layout of the Python package) |
 | `adapters/mastra/` | Mastra memory |
+| `adapters/letta-code/` | Letta Code mod: archival memory |
+| `adapters/n8n/` | n8n community node: memory and state |
 | `docs/adapters.md` | what each adapter maps and how it was measured |
 
 The contract is the network API of the specification repository (`oliviadb-spec`,
@@ -144,19 +146,19 @@ release of this client works with.
 `@olivia-db/client/testing` has `OliviaDbContainer`: the server with your schema and keys in a Docker
 container (the `docker` command, no other package), a client of each protocol per principal, `restartWith`,
 `cli`, restart-free `freshTenant` and NDJSON fixtures. Three ways to a server in a test (the core's
-[testing page](https://olivia-db.com/testing/) has the details):
+[testing page](https://docs.olivia-db.com/latest/testing/) has the details):
 
 ```ts
 import { OliviaDbContainer } from "@olivia-db/client/testing";
 
 // 1. A container: data survives restartWith(...), for tests of a schema's evolution.
-const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.13", { schema: "ledger.olv" });
+const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", { schema: "ledger.olv" });
 db.addKey("teller");
 await db.start();
 
 // 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restartWith is refused.
-const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.6.13", { schema: "ledger.olv", ephemeral: true });
+const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", { schema: "ledger.olv", ephemeral: true });
 ```
 
 Host ports are random (20000-29999) and the Docker container has no name unless you give them: `ports: { http: 21100,

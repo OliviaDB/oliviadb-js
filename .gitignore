@@ -2,5 +2,8 @@ node_modules/
 dist/
 __pycache__/
 oliviadb-embedded/native/
+oliviadb-dli/native/
 node_modules
+.fastembed_cache/
 /oliviadb-embedded/THIRD_PARTY.md
+/oliviadb-dli/THIRD_PARTY.md

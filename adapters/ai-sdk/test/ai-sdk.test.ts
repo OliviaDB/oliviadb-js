@@ -24,6 +24,19 @@ const reply = (content: any[], unified: "stop" | "tool-calls" = "stop") => ({
   warnings: [],
 });
 
+/** The text of the memory message of a prompt: a user message; no system message holds recalled text. */
+function recalled(prompt: any[]): string {
+  assert.deepEqual(
+    prompt.filter((m) => m.role === "system" && /memory-data|7781/.test(m.content)),
+    [],
+  );
+  const texts = prompt.filter((m) => m.role === "user").flatMap((m) => m.content.map((c: any) => c.text as string));
+  const memory = texts.filter((t) => t.includes("<memory-data>"));
+  assert.equal(memory.length, 1);
+  assert.equal(memory[0].match(/<\/memory-data>/g)?.length, 1); // recalled text cannot close the block
+  return memory[0];
+}
+
 test("memory tools: the model remembers a fact, then recalls it in another thread", { skip }, async () => {
   const thread = `t-${randomUUID()}`;
   const writer = new MockLanguageModelV4({
@@ -69,9 +82,10 @@ test("memory tools: the model remembers a fact, then recalls it in another threa
       return reply([{ type: "text", text: "Porto." }]);
     },
   });
+  // A fact carries no thread: it is recalled only without `threadOnly`.
   const r2 = await generateText({
     model: reader,
-    tools: oliviaDbMemoryTools({ client: client(), thread }),
+    tools: oliviaDbMemoryTools({ client: client(), thread, threadOnly: false }),
     stopWhen: stepCountIs(3),
     prompt: "Where does Ana live?",
   });
@@ -79,7 +93,7 @@ test("memory tools: the model remembers a fact, then recalls it in another threa
   assert.match(seen, /Ana \w+: Porto/); // the fact as OliviaDB keeps it (attribute names are canonicalized)
 });
 
-test("memory middleware: an earlier exchange is recalled into the system prompt", { skip }, async () => {
+test("memory middleware: an earlier exchange is recalled as data, not as instructions", { skip }, async () => {
   const thread = `t-${randomUUID()}`;
   const prompts: any[] = [];
   const model = new MockLanguageModelV4({
@@ -92,11 +106,7 @@ test("memory middleware: an earlier exchange is recalled into the system prompt"
   });
   assert.equal(await ask(model, client(), thread, "My order number is 7781."), "Got it, your order number is 7781.");
   assert.equal(await ask(model, client(), thread, "What is my order number?"), "It is 7781.");
-  const system = prompts[1]
-    .filter((m: any) => m.role === "system")
-    .map((m: any) => m.content)
-    .join("\n");
-  assert.match(system, /7781/);
+  assert.match(recalled(prompts[1]), /7781/);
 });
 
 test("chat persistence: UI messages saved, loaded by a new client, deleted", { skip }, async () => {
@@ -166,11 +176,7 @@ test("memory middleware: an exchange made with streamText is remembered too", { 
   // The exchange is stored when the stream ends; the second call recalls it.
   const r2 = streamText({ model: wrapped, prompt: "What is my order number?" });
   await r2.text;
-  const system = prompts[1]
-    .filter((m: any) => m.role === "system")
-    .map((m: any) => m.content)
-    .join("\n");
-  assert.match(system, /7781/);
+  assert.match(recalled(prompts[1]), /7781/);
 });
 
 test(
@@ -277,9 +283,10 @@ test("threadOnly: another thread's episode is not recalled", { skip }, async (tc
   await client().remember({ thread: a, text: `The secret pet is ${word}.`, step_id: randomUUID() });
   await client().remember({ thread: b, text: "Something unrelated about tea.", step_id: randomUUID() });
   const ctx = { toolCallId: "t", messages: [], context: {} } as any;
-  const open = oliviaDbMemoryTools({ client: client(), thread: b });
+  const open = oliviaDbMemoryTools({ client: client(), thread: b, threadOnly: false });
   assert.match((await open.recallMemory.execute!({ query: `What is ${word}?` }, ctx)) as string, new RegExp(word));
-  const only = oliviaDbMemoryTools({ client: client(), thread: b, threadOnly: true });
+  // The default with a thread: only that thread.
+  const only = oliviaDbMemoryTools({ client: client(), thread: b });
   assert.doesNotMatch(
     (await only.recallMemory.execute!({ query: `What is ${word}?` }, ctx)) as string,
     new RegExp(word),

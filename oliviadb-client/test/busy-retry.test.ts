@@ -102,3 +102,22 @@ test("busyRetry(0) throws the busy answer at once", async () => {
     s.close();
   }
 });
+
+test("the pauses are drawn from their upper half, so that callers do not come back together", async (t) => {
+  const real = globalThis.setTimeout;
+  const seen: number[] = [];
+  t.mock.method(Math, "random", () => 0);
+  t.mock.method(globalThis, "setTimeout", (done: () => void, ms: number) => {
+    if (ms >= 25 && ms <= 1000) seen.push(ms);
+    return real(done, ms > 1000 ? ms : 1);
+  });
+  const s = await server(3);
+  const c = (await NativeClient.connectTcp("127.0.0.1", s.port, "token", "k")).keepalive(null);
+  try {
+    await c.txn({ ops: [] });
+    assert.deepEqual(seen, [25, 50, 100]);
+  } finally {
+    c.close();
+    s.close();
+  }
+});

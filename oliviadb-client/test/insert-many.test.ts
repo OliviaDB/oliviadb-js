@@ -5,6 +5,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbClient } from "../src/index.ts";
 import { Db, Path, V, type CanInsert } from "../src/dsl.ts";
+import { noTxnIds } from "./no-txn-ids.ts";
 
 const shelf = {
   type: "Shelf",
@@ -46,7 +47,9 @@ function fixture(failFirstPath?: string, scopeAggregate = false) {
       headers: { "content-type": "application/json" },
     });
   };
-  const db = new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
+  const db = new Db(
+    new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch: noTxnIds(fetch), retries: 0 }),
+  );
   return { db, sent, peak: () => peak };
 }
 
@@ -89,6 +92,30 @@ test("insertMany under txn scope aggregate: a chunk of several roots is sent by 
     [2, 1, 1, 1, 1, 1, 1],
   );
   assert.equal(r2.inserted, 6);
+});
+
+// OliviaDB/oliviadb#1122: the server limits a request body to 1 MiB (413 `body-too-large`,
+// nothing applied). 20 nodes of 90 KB are 1.8 MB: halved, all are stored.
+test("insertMany: a chunk above the request size limit is halved", async () => {
+  const sent: number[] = [];
+  const fetch: typeof globalThis.fetch = async (_url, init) => {
+    const n = (JSON.parse(init?.body as string) as { ops: unknown[] }).ops.length;
+    sent.push(n);
+    const large = n * 90_000 > 1 << 20;
+    const body = large
+      ? { type: "https://olivia-db.com/problems/body-too-large", title: "too large", status: 413, retryable: false }
+      : { results: Array.from({ length: n }, () => ({ op: "insert" })), version: 1 };
+    return new Response(JSON.stringify(body), {
+      status: large ? 413 : 200,
+      headers: { "content-type": large ? "application/problem+json" : "application/json" },
+    });
+  };
+  const db = new Db(
+    new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch: noTxnIds(fetch), retries: 0 }),
+  );
+  const r = await db.insertMany(coll, items(20), { chunk: 100 });
+  assert.deepEqual(sent, [20, 10, 10]);
+  assert.equal(r.inserted, 20);
 });
 
 test("insertMany in order: the first failed chunk stops the rest", async () => {

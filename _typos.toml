@@ -9,3 +9,5 @@ NIN = "NIN"
 emial = "emial"
 balanse = "balanse"
 staus = "staus"
+# A malformed schema type the schema test expects the client to reject.
+strng = "strng"

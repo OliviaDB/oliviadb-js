@@ -5,7 +5,10 @@
 `MemoryStorage` domain (`OliviaDBMemoryStorage`) keeps threads, messages, resources and
 working memory in OliviaDB, so they outlive the process and every instance that reaches the
 server shares them. A concurrent change is reported (`OliviaDbConflictError`), never lost.
-Tested with @mastra/core 1.87.0 and 1.90.0, @mastra/memory 1.42.0 and 1.45.0; both are peer dependencies (`>=1.87.0 <2`, `>=1.42.0 <2`), so the application's copy is the one used.
+Pending signals are safe within one storage object in a process; across two storage objects over
+one root, a claim racing with `closeSignalRun` can lose signals (OliviaDB/oliviadb#405, follow-up
+comment).
+Tested with @mastra/core 1.87.0 and 1.91.0, @mastra/memory 1.42.0 and 1.45.0; both are peer dependencies (`>=1.87.0 <2`, `>=1.42.0 <2`), so the application's copy is the one used.
 
 ## Install
 

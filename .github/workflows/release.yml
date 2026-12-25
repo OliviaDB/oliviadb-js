@@ -7,6 +7,8 @@ name: release
 on:
   push:
     tags: ["v*.*.*"]
+  # By hand: only ask npm whether it trusts this workflow for every package (the publishers job).
+  workflow_dispatch:
 permissions:
   contents: read
 jobs:
@@ -15,7 +17,22 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       actions: read
+      contents: read
     steps:
+      - name: A release runs on a tag of a commit on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          case "$GITHUB_REF" in
+          refs/tags/v[0-9]*.[0-9]*.[0-9]*) ;;
+          *) echo "::error::a release runs on a tag vX.Y.Z, not on $GITHUB_REF"; exit 1 ;;
+          esac
+          # GitHub REST, "Compare two commits": identical or behind means main holds the commit.
+          on=$(gh api "repos/$GITHUB_REPOSITORY/compare/main...$GITHUB_SHA" --jq .status)
+          case "$on" in
+          identical | behind) ;;
+          *) echo "::error::$GITHUB_SHA is not on main (compared with main: $on)"; exit 1 ;;
+          esac
       - name: The ci run of this commit on main succeeded
         if: ${{ github.event_name == 'push' }}
         env:
@@ -32,8 +49,29 @@ jobs:
           done
           echo "::error::no finished ci run of $GITHUB_SHA on main after three hours"; exit 1
 
-  build:
+  # Before anything is built or published: npm trusts this workflow for every package that will
+  # be published. A missing trusted publisher stops the release here, not between two uploads.
+  publishers:
     needs: ci-green
+    runs-on: ubuntu-24.04
+    environment: ${{ vars.OLIVIADB_NPM_PUBLISH == 'true' && 'npm' || '' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24.14.1"
+          package-manager-cache: false
+      - if: vars.OLIVIADB_NPM_PUBLISH == 'true'
+        run: node tools/npm_publisher_check.mjs
+
+  build:
+    needs: publishers
+    if: ${{ github.event_name == 'push' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -50,15 +88,17 @@ jobs:
         run: |
           v="${TAG#v}"
           npm ci --no-audit --no-fund
-          for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph adapters/mastra; do
+          for w in oliviadb-client oliviadb-embedded oliviadb-dli adapters/ai-sdk adapters/langgraph adapters/mastra adapters/letta-code adapters/n8n; do
             have=$(node -p "require('./$w/package.json').version")
             [ "$have" = "$v" ] || { echo "::error::$w/package.json has version $have, the tag says $v"; exit 1; }
           done
-          # The addon of @olivia-db/embedded per platform, from the core's release of the same version.
+          # The addons of @olivia-db/embedded and @olivia-db/dli per platform, from the core's release of the same version.
           GH_TOKEN="$GH_TOKEN" tools/natives.sh "$v"
           n=$(find oliviadb-embedded/native -name embedded.node | wc -l)
           [ "$n" = 4 ] || { echo "::error::oliviadb-embedded carries $n addons, not 4"; exit 1; }
-          [ -s oliviadb-embedded/THIRD_PARTY.md ] || { echo "::error::oliviadb-embedded has no THIRD_PARTY.md for its addons"; exit 1; }
+          n=$(find oliviadb-dli/native -name dli.node | wc -l)
+          [ "$n" = 4 ] || { echo "::error::oliviadb-dli carries $n addons, not 4"; exit 1; }
+          [ -s oliviadb-embedded/THIRD_PARTY.md ] && [ -s oliviadb-dli/THIRD_PARTY.md ] || { echo "::error::oliviadb-embedded or oliviadb-dli has no THIRD_PARTY.md for its addons"; exit 1; }
           mkdir -p dist
           npm pack --workspaces --pack-destination dist
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -136,12 +176,12 @@ jobs:
       - name: Publish, the client first (the adapters depend on it)
         run: |
           npm ci --no-audit --no-fund
-          for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph adapters/mastra; do
+          for w in oliviadb-client oliviadb-embedded oliviadb-dli adapters/ai-sdk adapters/langgraph adapters/mastra adapters/letta-code adapters/n8n; do
             npm publish "$(sh tools/release_tarball.sh "$w")" --access public --provenance
           done
       - name: The npm packages are the release tarballs
         run: |
-          for w in oliviadb-client oliviadb-embedded adapters/ai-sdk adapters/langgraph adapters/mastra; do
+          for w in oliviadb-client oliviadb-embedded oliviadb-dli adapters/ai-sdk adapters/langgraph adapters/mastra adapters/letta-code adapters/n8n; do
             name=$(node -p "require('./$w/package.json').name")
             tgz=$(sh tools/release_tarball.sh "$w")
             want="sha512-$(openssl dgst -sha512 -binary "$tgz" | base64 -w0)"

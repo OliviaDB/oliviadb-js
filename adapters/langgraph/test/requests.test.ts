@@ -49,11 +49,31 @@ function fake(many: boolean) {
       return { items: keys.map((k) => doc(ns, k)) };
     }
     if (path === "/v1/state/list") {
-      const items = [...docs.values()]
+      let items = [...docs.values()]
         .filter((d) => JSON.stringify(d.namespace) === JSON.stringify(ns))
         .sort((a, c) => (a.key < c.key ? -1 : 1));
       if (b.reverse) items.reverse();
-      return { items: items.slice(0, (b.limit as number) ?? 100), next: null };
+      const after = b.after as string | undefined;
+      if (after !== undefined) {
+        items = items.filter((d) => (b.reverse ? d.key < after : d.key > after));
+      }
+      const limit = (b.limit as number) ?? 100;
+      const page = items.slice(0, limit);
+      const next = items.length > limit ? page[page.length - 1].key : null;
+      return { items: page, next };
+    }
+    if (path === "/v1/state/namespaces") {
+      const pre = (b.prefix as string[] | undefined) ?? [];
+      const maxDepth = b.max_depth as number | undefined;
+      const set = new Map<string, string[]>();
+      for (const d of docs.values()) {
+        if (d.namespace.length >= pre.length && pre.every((p, i) => d.namespace[i] === p)) {
+          const n = maxDepth ? d.namespace.slice(0, maxDepth) : d.namespace;
+          set.set(JSON.stringify(n), n);
+        }
+      }
+      const namespaces = [...set.values()].sort((a, c) => (a.join("\0") < c.join("\0") ? -1 : 1));
+      return { namespaces, next: null };
     }
     if (path === "/v1/state/search") {
       searches.push(b);
@@ -248,4 +268,81 @@ test("a fork of a thread with integer channel versions (0.6.0 or earlier) is ref
   const d1 = await s.put(t2, mk(1), meta, { a: "00000000000000000000000000000001.1" });
   await s.put(d1, mk(2), meta, { a: "00000000000000000000000000000002.1" });
   await s.put(d1, mk(5), meta, { a: "00000000000000000000000000000002.2" });
+});
+
+test("list(filter=...) and list(before=..., limit=1) on a 1,000-step thread avoid extra pages and match MemorySaver (#883)", async () => {
+  const { MemorySaver } = await import("@langchain/langgraph-checkpoint");
+  type RunnableConfig = Parameters<OliviaDBSaver["put"]>[0];
+  const f = fake(true);
+  const s = new OliviaDBSaver(f.client, { root: ["r"] });
+  const ref = new MemorySaver();
+  let cS: RunnableConfig = { configurable: { thread_id: "th", checkpoint_ns: "" } };
+  let cR: RunnableConfig = { configurable: { thread_id: "th", checkpoint_ns: "" } };
+  const versions: Record<string, string> = {
+    c0: "00000000000000000000000000000001.0",
+    c1: "00000000000000000000000000000001.0",
+  };
+  const ids: string[] = [];
+  for (let n = 0; n < 1002; n++) {
+    const ch = `c${n % 2}`;
+    versions[ch] = `${String(n + 2).padStart(32, "0")}.0`;
+    const id = `00000000-0000-0000-0000-${String(n + 1).padStart(12, "0")}`;
+    ids.push(id);
+    const values = Object.fromEntries(Object.entries(versions).map(([k, v]) => [k, `${k}-${v}`]));
+    const checkpoint = { ...ck(values, { ...versions }), id };
+    const md = { source: "loop" as const, step: n, parents: {} };
+    const nv = n === 0 ? { ...versions } : { [ch]: versions[ch] };
+    cS = await s.put(cS, checkpoint, md, nv);
+    cR = await ref.put(cR, checkpoint, md);
+    await s.putWrites(cS, [["c0", `w${n}`]], `task${n}`);
+    await ref.putWrites(cR, [["c0", `w${n}`]], `task${n}`);
+  }
+  const collect = async (gen: AsyncGenerator<unknown>) => {
+    const out = [];
+    for await (const x of gen) out.push(x);
+    return out;
+  };
+
+  // With checkpoint_ns and filter={step: 500}: no namespaces call, 2 list pages + 1 get_many + 1 writes = 4.
+  f.calls.length = 0;
+  const gotNs = await collect(
+    s.list({ configurable: { thread_id: "th", checkpoint_ns: "" } }, { filter: { step: 500 } }),
+  );
+  const wantNs = await collect(
+    ref.list({ configurable: { thread_id: "th", checkpoint_ns: "" } }, { filter: { step: 500 } }),
+  );
+  assert.deepEqual(gotNs, wantNs);
+  assert.equal(f.count("/v1/state/namespaces"), 0, `unexpected namespaces call: ${f.calls.join(", ")}`);
+  assert.ok(f.calls.length <= 4, `expected <= 4 requests, got ${f.calls.length}: ${f.calls.join(", ")}`);
+
+  // Without checkpoint_ns and filter={step: 500}: 1 namespaces + 2 list pages + 1 get_many + 1 writes = 5.
+  f.calls.length = 0;
+  const gotNoNs = await collect(s.list({ configurable: { thread_id: "th" } }, { filter: { step: 500 } }));
+  const wantNoNs = await collect(ref.list({ configurable: { thread_id: "th" } }, { filter: { step: 500 } }));
+  assert.deepEqual(gotNoNs, wantNoNs);
+  assert.ok(f.calls.length <= 5, `expected <= 5 requests, got ${f.calls.length}: ${f.calls.join(", ")}`);
+
+  // With filter AND limit=1: still uses full checkpoint pages (1000), not limit=1 pages.
+  f.calls.length = 0;
+  const gotLim = await collect(
+    s.list({ configurable: { thread_id: "th", checkpoint_ns: "" } }, { filter: { step: 500 }, limit: 1 }),
+  );
+  const wantLim = await collect(
+    ref.list({ configurable: { thread_id: "th", checkpoint_ns: "" } }, { filter: { step: 500 }, limit: 1 }),
+  );
+  assert.deepEqual(gotLim, wantLim);
+  assert.ok(f.calls.length <= 3, `expected <= 3 requests, got ${f.calls.length}: ${f.calls.join(", ")}`);
+
+  // With before at depth 1001 and limit=1: starts at before via `after`, 1 list page + 1 get_many + 1 writes = 3.
+  const beforeCfg = { configurable: { thread_id: "th", checkpoint_ns: "", checkpoint_id: ids[1] } };
+  f.calls.length = 0;
+  const gotBefore = await collect(
+    s.list({ configurable: { thread_id: "th", checkpoint_ns: "" } }, { before: beforeCfg, limit: 1 }),
+  );
+  const wantBefore = await collect(
+    ref.list({ configurable: { thread_id: "th", checkpoint_ns: "" } }, { before: beforeCfg, limit: 1 }),
+  );
+  assert.deepEqual(gotBefore, wantBefore);
+  assert.equal(f.count("/v1/state/list"), 2, `expected 2 state/list calls (1 ckpt + 1 writes): ${f.calls.join(", ")}`);
+  assert.ok(f.calls.length <= 3, `expected <= 3 requests, got ${f.calls.length}: ${f.calls.join(", ")}`);
 });

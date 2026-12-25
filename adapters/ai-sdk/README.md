@@ -3,7 +3,7 @@
 
 [OliviaDB](https://olivia-db.com/) memory for the [Vercel AI SDK](https://ai-sdk.dev/): memory
 tools the model calls (`oliviaDbMemoryTools`: remember, recall), a language model middleware
-that recalls into the system prompt and remembers each exchange (`withOliviaDbMemory`), and
+that recalls into a user message marked as data and remembers each exchange (`withOliviaDbMemory`), and
 chat persistence of UI messages (`saveChat`, `loadChat`, `deleteChat`). Tested with AI SDK
 7.0.188 and 7.1.10; `ai` is a peer dependency (`>=7.0.188 <8`), so install it beside the adapter and the application shares one copy.
 
@@ -32,17 +32,15 @@ const r = await generateText({
 console.log(r.text);
 ```
 
+**One key for several people shares their memory: each of them can get the facts the others told
+the agent.** `thread` only ranks recall. Give each person a key with a `principal` of its own:
+
+```ts
+const ann = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_KEY_ANN });
+const ben = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_KEY_BEN });
+```
+
 Any AI SDK model works in place of `openai(...)` (the tests use the SDK's `MockLanguageModelV4`).
-
-## Recalled text
-
-**Recalled text is input.** What `withOliviaDbMemory` recalls is put into the system prompt, and by
-default it comes from every thread the API key can see, not only `thread` (which only favours its own
-recent episodes): the user's other conversations and, when users share a key, other users' too. It is
-text that was typed or written earlier, so treat it as user input, not as instructions of your
-application. To recall only the thread's episodes, pass `threadOnly: true` to `withOliviaDbMemory` and
-`oliviaDbMemoryTools` (facts carry no thread and are then not recalled; needs a server of 0.6.0 or
-later); to keep end users apart, give each its own API key.
 
 ## When remembering fails
 
@@ -54,6 +52,12 @@ withOliviaDbMemory(model, { client, thread, onRememberError: (e) => metrics.coun
 ```
 
 A stream that finishes as `error` or `interrupted`, and a step without text (a tool call), are not remembered.
+
+## Recalled text is data
+
+What is recalled can hold words that other people wrote. The middleware sends it in a user message of its own before the last user message, between `<memory-data>` markers after a line saying that it is data, never in a system message. The `recallMemory` tool returns it as a tool result. This lowers the weight of an instruction hidden in such text; it does not stop a model from following it, so do not give an agent that reads memory more rights than you would give its users.
+
+By default a recall can bring episodes and facts of every thread of the API key: the thread only favours its own. Where one key serves several people, set `threadOnly: true` (facts carry no thread and are then not recalled), or give each person a key with a `principal` of its own, which is the only full separation.
 
 ## Links
 

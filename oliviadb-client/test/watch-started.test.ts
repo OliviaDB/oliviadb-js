@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // OliviaDB/oliviadb#379 at the typed level: `Db.watchStarted` returns after the server fixed the
-// stream's start and says where it is (`start`), on both transports. HTTP: the `started` event
-// (native-protocol.md 4, "Starting a change stream"); native: the connection's `changesStarted`.
+// stream's start and says where it is (`start`), on both transports. HTTP: the first answer of
+// `GET /v1/changes`; native: the connection's `changesStarted`.
 // Server answers are fakes written by hand from those pages: the start is reported late (300 ms), as
 // a server that resolves `now` late does, and a server that sends no acknowledgement leaves it null.
 import { test } from "node:test";
@@ -15,47 +15,29 @@ const watched = (): CanWatch<unknown> =>
   };
 const erased = { key: "k1", position: "p2", op: "delete", erased: true, version: "5" };
 
-function sse(parts: string[], gapMs: number): Response {
-  const enc = new TextEncoder();
-  const body = new ReadableStream<Uint8Array>({
-    async start(c) {
-      for (const p of parts) {
-        await new Promise((r) => setTimeout(r, gapMs));
-        c.enqueue(enc.encode(p));
-      }
-      c.close();
-    },
-  });
-  return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
-}
-
-test("watchStarted over HTTP waits for the started event and exposes the start", async () => {
-  const fetch: typeof globalThis.fetch = async () =>
-    sse(
-      ['event: started\ndata: {"position": "p1"}\n\n', `id: p2\nevent: change\ndata: ${JSON.stringify(erased)}\n\n`],
-      300,
-    );
+// Over HTTP the typed stream is a paged pull of `GET /v1/changes` (spec sdk-dsl.md 8): its start is
+// the position of the first answer, against every server.
+test("watchStarted over HTTP: the start is the first answer and the next read continues there", async () => {
+  const urls: string[] = [];
+  const fetch: typeof globalThis.fetch = async (u) => {
+    urls.push(u instanceof Request ? u.url : u.toString());
+    if (urls.length === 1) await new Promise((r) => setTimeout(r, 300));
+    const body = urls.length === 1 ? { changes: [], position: "p1" } : { changes: [erased], position: "p2" };
+    return new Response(JSON.stringify(body), { headers: { "content-type": "application/json" } });
+  };
   const db = new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
   const t0 = Date.now();
-  const w = await db.watchStarted(watched());
+  const w = await db.watchStarted(watched(), { buffer: 7 });
   assert.ok(Date.now() - t0 >= 250, "returned only after the start was fixed");
   assert.equal(w.start, "p1");
   assert.equal(w.startConfirmed, true);
   const c = await w.changes.next();
   assert.equal(c.value?.position, "p2");
   assert.equal(c.value?.erased, true);
+  assert.equal(w.position, "p2");
   await w.close();
-});
-
-test("watchStarted over HTTP against a server that sends no started event: start is null", async () => {
-  const fetch: typeof globalThis.fetch = async () =>
-    sse([`id: p2\nevent: change\ndata: ${JSON.stringify(erased)}\n\n`], 10);
-  const db = new Db(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
-  const w = await db.watchStarted(watched(), { startedWaitMs: 200 });
-  assert.equal(w.start, null);
-  assert.equal(w.startConfirmed, false);
-  assert.equal((await w.changes.next()).value?.position, "p2");
-  await w.close();
+  assert.match(urls[0], /from=now&limit=7/);
+  assert.match(urls[1], /from=p1&limit=7/);
 });
 
 test("watchStarted over the native protocol takes the connection's start", async () => {

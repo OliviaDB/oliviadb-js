@@ -3,7 +3,8 @@
 #   OLIVIADB_SERVER_URL, OLIVIADB_API_KEY, OLIVIADB_ADMIN_KEY, and for a server built from the
 #   core OLIVIADB_NATIVE_ADDR (the native protocol over TLS, ALPN oliviadb/1, with the schema
 #   tools/sdk.olv), OLIVIADB_NATIVE_TLS=1, OLIVIADB_CA_FILE (the server's certificate) and
-#   OLIVIADB_WRONG_CA_FILE (a certificate that did not sign it, for the handshake test)
+#   OLIVIADB_WRONG_CA_FILE (a certificate that did not sign it, for the handshake test),
+#   OLIVIADB_DLI_TEST_SERVER (the same native address, serving the DL/I programs LOADPSB, READPSB and READ2PSB)
 # and stops the server when the sourcing shell exits. The server comes from, in order:
 #   OLIVIADB_SERVER_URL already set  a server you run (OLIVIADB_API_KEY and OLIVIADB_ADMIN_KEY must be set)
 #   OLIVIADB_IMAGE=<image>           a Docker image of OliviaDB (the published image, or one built
@@ -58,17 +59,19 @@ if [ -n "${OLIVIADB_SERVER_URL:-}" ]; then
   : "${OLIVIADB_API_KEY:?OLIVIADB_API_KEY must be set with OLIVIADB_SERVER_URL}"
   : "${OLIVIADB_ADMIN_KEY:=$OLIVIADB_API_KEY}"
   export OLIVIADB_SERVER_URL OLIVIADB_API_KEY OLIVIADB_ADMIN_KEY
-elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
+# With OLIVIADB_REQUIRE_LIVE=1 the image is for the container tests and the server comes from the core.
+elif [ -n "${OLIVIADB_IMAGE:-}" ] && [ "${OLIVIADB_REQUIRE_LIVE:-}" != 1 ]; then
   # The image serves what a server built from the core serves here (docs/docker.md of the
   # core): the schema tools/sdk.olv and the native protocol over TLS (OLIVIADB_NATIVE=1),
   # under tenant acme and principal sdk-agent. The application key has no admin profile in
   # the image: the operator routes (subject export and erase) take a second key, given in
   # OLIVIADB_ADMIN_KEY.
   OLIVIADB_TEST_DIR=$(mktemp -d)
-  mkdir -p "$OLIVIADB_TEST_DIR/tls" "$OLIVIADB_TEST_DIR/in"
+  mkdir -p "$OLIVIADB_TEST_DIR/tls" "$OLIVIADB_TEST_DIR/in/dli"
+  cp oliviadb-dli/test/dli/* "$OLIVIADB_TEST_DIR/in/dli/"
   for _c in server wrong; do
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
-      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE" \
       -keyout "$OLIVIADB_TEST_DIR/$_c.key" -out "$OLIVIADB_TEST_DIR/$_c.pem" 2>/dev/null
   done
   cp "$OLIVIADB_TEST_DIR/server.pem" "$OLIVIADB_TEST_DIR/server.key" "$OLIVIADB_TEST_DIR/tls/"
@@ -77,15 +80,17 @@ elif [ -n "${OLIVIADB_IMAGE:-}" ]; then
   chmod -R a+rX "$OLIVIADB_TEST_DIR/tls" "$OLIVIADB_TEST_DIR/in"
   _port=$(oliviadb_free_port)
   _nport=$(oliviadb_free_port)
-  export OLIVIADB_API_KEY=contract-key OLIVIADB_ADMIN_KEY=contract-admin-key
+  export OLIVIADB_API_KEY=contract-client-key OLIVIADB_ADMIN_KEY=contract-admin-key
   OLIVIADB_TEST_CONTAINER=$(docker run -d -p "127.0.0.1:$_port:8443" -p "127.0.0.1:$_nport:7655" \
-    -e OLIVIADB_API_KEY=contract-key -e OLIVIADB_ADMIN_KEY=contract-admin-key \
+    -e OLIVIADB_API_KEY=contract-client-key -e OLIVIADB_ADMIN_KEY=contract-admin-key \
     -e OLIVIADB_TENANT=acme -e OLIVIADB_PRINCIPAL=sdk-agent \
     -e OLIVIADB_DEMO_CUSTOMERS=10 -e OLIVIADB_DEMO_DAYS=2 \
     -e OLIVIADB_SCHEMA=in/sdk.olv -e OLIVIADB_NATIVE=1 \
+    -e OLIVIADB_DLI_STORE=dli-store -e OLIVIADB_DLI_LIBRARY=in/dli -e OLIVIADB_DLI_PROGRAMS=LOADPSB,READPSB,READ2PSB \
     -v "$OLIVIADB_TEST_DIR/tls:/data/tls" -v "$OLIVIADB_TEST_DIR/in:/data/in:ro" "$OLIVIADB_IMAGE")
   export OLIVIADB_SERVER_URL="https://localhost:$_port"
   export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
+  export OLIVIADB_DLI_TEST_SERVER="localhost:$_nport"
   export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/server.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/wrong.pem"
   export OLIVIADB_WRONG_KEY_FILE="$OLIVIADB_TEST_DIR/wrong.key"
   oliviadb_trust "$OLIVIADB_CA_FILE"
@@ -105,14 +110,19 @@ else
   # protocol over TLS with a certificate made here (and another one that did not sign it).
   # (Sourced from the repository's root, as check.sh does.)
   cp tools/sdk.olv "$OLIVIADB_TEST_DIR/sdk.olv"
+  # DL/I programs through the server (@olivia-db/dli in client mode): the library of
+  # oliviadb-dli/test/dli, its PSBs granted to sdk-agent, over the native protocol's TLS.
+  mkdir -p "$OLIVIADB_TEST_DIR/dli"
+  cp oliviadb-dli/test/dli/* "$OLIVIADB_TEST_DIR/dli/"
   for _c in server wrong; do
     openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=localhost \
-      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" \
+      -addext "subjectAltName=DNS:localhost,IP:127.0.0.1" -addext "basicConstraints=critical,CA:FALSE" \
       -keyout "$OLIVIADB_TEST_DIR/$_c.key" -out "$OLIVIADB_TEST_DIR/$_c.pem" 2>/dev/null
   done
   cat > "$OLIVIADB_TEST_DIR/config.json" <<JSON
 {"listen": "127.0.0.1:$_port", "dir": "data", "schema": "sdk.olv", "native_listen": "127.0.0.1:$_nport",
  "tls": {"cert": "server.pem", "key": "server.key"},
+ "dli": {"store": "dli-store", "library": "dli", "views": {}, "programs": {"grants": {"sdk-agent": ["LOADPSB", "READPSB", "READ2PSB"]}}},
  "api_keys": [
   {"sha256": "$(oliviadb_sha256 client-key)", "tenant": "acme", "principal": "sdk-agent", "profiles": ["read", "memory"]},
   {"sha256": "$(oliviadb_sha256 admin-key)", "tenant": "acme", "principal": "sdk-admin", "profiles": ["read", "memory", "admin"]},
@@ -124,6 +134,7 @@ JSON
   OLIVIADB_TEST_PID=$!
   trap '_rc=$?; kill $OLIVIADB_TEST_PID 2>/dev/null || true; wait $OLIVIADB_TEST_PID 2>/dev/null || true; rm -rf "$OLIVIADB_TEST_DIR"; exit $_rc' EXIT
   export OLIVIADB_SERVER_URL="https://localhost:$_port" OLIVIADB_API_KEY=client-key OLIVIADB_ADMIN_KEY=admin-key OLIVIADB_PROPOSER_KEY=proposer-key OLIVIADB_APPROVER_KEY=approver-key
+  export OLIVIADB_DLI_TEST_SERVER="localhost:$_nport"
   export OLIVIADB_NATIVE_ADDR="localhost:$_nport" OLIVIADB_NATIVE_TLS=1
   export OLIVIADB_CA_FILE="$OLIVIADB_TEST_DIR/server.pem" OLIVIADB_WRONG_CA_FILE="$OLIVIADB_TEST_DIR/wrong.pem"
   # The wrong certificate's key: the ALPN test serves TLS with it in process.

@@ -29,6 +29,9 @@
  * failover, network) is not reconnected by this class: requests reject and `closed` is true;
  * `ReconnectingNativeClient` connects again by itself.
  */
+import { brandErrors } from "./brand.ts";
+import { newTxnId, opPaths, TXN_ID_CAPABILITY } from "./txnid.ts";
+import { noTxnIds, type Outcome } from "./index.ts";
 import * as net from "node:net";
 import * as tls from "node:tls";
 import {
@@ -40,16 +43,23 @@ import {
   tell,
   type ReconnectHook,
   UnavailableError,
+  ConnectionClosedError,
   type Json,
   type RequestHook,
   type RequestOptions,
   type TraceparentSource,
   isTlsFailure,
+  isFinalFailure,
+  failureText,
+  RETRY_FOR_MS,
 } from "./index.ts";
 import { trimEndChar } from "./text.ts";
+import { warnClearText } from "./warn.ts";
 import { readCaFile } from "./pem.ts";
 
 const HEADER = 10;
+/** `max_frame` where READY has not said another (spec section 2). */
+const DEFAULT_MAX_FRAME = 1 << 20;
 const MORE = 0x02;
 const OP = {
   HELLO: 0x01,
@@ -65,6 +75,7 @@ const OP = {
   END: 0x16,
   UNDESCRIBE: 0x17,
   STARTED: 0x18,
+  CREDIT: 0x23,
   CANCEL: 0x20,
   PING: 0x21,
 } as const;
@@ -95,6 +106,16 @@ function text(b: Uint8Array): string {
 }
 
 // ---- body fields (spec section 2: big-endian integers, LEB128 varints) ----
+
+/** The largest offset or length a descriptor gives (spec section 5, "What a client refuses"). */
+const MAX_SIZE = 2 ** 31 - 1;
+
+/** A type's whole number from 0 to `max`, in digits only; undefined otherwise. */
+function typeNumber(s: string, max: number): number | undefined {
+  if (!/^[0-9]+$/.test(s)) return undefined;
+  const n = Number(s);
+  return n <= max ? n : undefined;
+}
 
 class Rd {
   p: number;
@@ -135,6 +156,12 @@ class Rd {
       if ((x & 0x80) === 0) return Number(v);
     }
     throw new NativeProtocolError("a varint longer than 10 bytes");
+  }
+  /** A varint that is an offset or a length in a descriptor. */
+  size(): number {
+    const v = this.varint();
+    if (v > MAX_SIZE) throw new NativeProtocolError(`an offset or a length of ${v} (at most ${MAX_SIZE})`);
+    return v;
   }
   lp(): Uint8Array {
     return this.take(this.varint());
@@ -190,13 +217,13 @@ export function parseType(t: string): Type {
   const bad = () => new NativeProtocolError(`type ${t}`);
   if (t.startsWith("string(")) return { kind: "string" };
   if (t.startsWith("bytes(") && t.endsWith(")")) {
-    const n = Number(t.slice(6, -1));
-    if (!Number.isInteger(n)) throw bad();
+    const n = typeNumber(t.slice(6, -1), MAX_SIZE);
+    if (n === undefined) throw bad();
     return { kind: "bytes", length: n };
   }
   if (t.startsWith("decimal(") && t.endsWith(")")) {
-    const s = Number((t.slice(8, -1).split(",")[1] ?? "0").trim());
-    if (!Number.isInteger(s)) throw bad();
+    const s = typeNumber((t.slice(8, -1).split(",")[1] ?? "0").trim(), 255);
+    if (s === undefined) throw bad();
     return { kind: "decimal", scale: s };
   }
   if (t.startsWith("int")) return { kind: "int", signed: true };
@@ -321,8 +348,8 @@ function readField(r: Rd): Field {
     typeText,
     type: parseType(typeText),
     tail: r.u8() === 1,
-    offset: r.varint(),
-    length: r.varint(),
+    offset: r.size(),
+    length: r.size(),
     scale: r.u8(),
     shown: r.u8(),
   };
@@ -348,7 +375,7 @@ function describe(body: Uint8Array): [number, Desc] {
     }
     key.push({ name, type, descending });
   }
-  const fixed = r.varint();
+  const fixed = r.size();
   const fields: Field[] = [];
   for (let i = r.varint(); i > 0; i--) fields.push(readField(r));
   for (let i = r.varint(); i > 0; i--) {
@@ -372,8 +399,9 @@ function describe(body: Uint8Array): [number, Desc] {
   if (!r.atEnd) {
     for (let i = r.varint(); i > 0; i--) {
       const number = r.varint();
-      const byte = r.varint();
+      const byte = r.size();
       const bit = r.u8();
+      if (bit > 7) throw new NativeProtocolError(`presence bit ${bit} outside 0..8`);
       const f = fields.find((x) => x.number === number);
       if (f) f.presence = { byte, bit };
     }
@@ -392,13 +420,16 @@ function beInt(b: Uint8Array, signed: boolean): bigint {
   return v;
 }
 
+const I128_END = 1n << 127n;
+
 /** A packed decimal's unscaled value; undefined when the bytes are not packed decimal. */
 function packed(b: Uint8Array): bigint | undefined {
   let v = 0n;
   for (let i = 0; i < b.length; i++) {
     const hi = b[i] >> 4;
     const lo = b[i] & 15;
-    if (hi > 9) return undefined;
+    // More than a 128-bit integer holds: not a decimal.
+    if (hi > 9 || v >= I128_END) return undefined;
     v = v * 10n + BigInt(hi);
     if (i + 1 < b.length) {
       if (lo > 9) return undefined;
@@ -761,13 +792,17 @@ function keyPart(b: Uint8Array, p: { at: number }, t: Type, desc: boolean): KeyV
     case "timestamp": {
       const h = by(p.at);
       const n = h >= 0x80 ? h - 0x80 : 0x80 - h;
+      if (n > 16) throw new NativeProtocolError(`an integer key part of ${n} bytes (at most 16)`);
       let m = 0n;
       for (let i = 0; i < n; i++) {
         const x = by(p.at + 1 + i);
         m = (m << 8n) | BigInt(h >= 0x80 ? x : ~x & 0xff);
       }
       p.at += 1 + n;
-      return h >= 0x80 ? m : -m;
+      const v = h >= 0x80 ? m : -m;
+      const end = t.kind === "date" || t.kind === "timestamp" ? 1n << 63n : I128_END;
+      if (v >= end || v < -end) throw new NativeProtocolError(`a ${t.kind} key part out of range`);
+      return v;
     }
     case "float64": {
       let k = 0n;
@@ -781,6 +816,7 @@ function keyPart(b: Uint8Array, p: { at: number }, t: Type, desc: boolean): KeyV
     case "bool":
       return by(p.at++) !== 0;
     case "bytes": {
+      if (t.length > b.length - p.at) throw new NativeProtocolError("a key part shorter than its encoding");
       const v = new Uint8Array(t.length);
       for (let i = 0; i < t.length; i++) v[i] = by(p.at + i);
       p.at += t.length;
@@ -887,6 +923,9 @@ function head(b: Uint8Array) {
   return { at: r.p, version, next, base, applied, tokens, cuts };
 }
 
+/** `toJson(false)` of an answer that is not one node: the caller's mistake. */
+class ListingAnswerError extends TypeError {}
+
 /** A read's answer: its frames as received, nodes read from them on demand. */
 export class Rows {
   frames: Array<[Uint8Array, Descs]> = [];
@@ -916,7 +955,8 @@ export class Rows {
     return out;
   }
 
-  /** The answer as the HTTP API's JSON for a GET of a node (`listing` false) or a listing. */
+  /** The answer as the HTTP API's JSON for a GET of a node (`listing` false) or a listing.
+   *  `toJson(false)` of a listing's answer is a `TypeError`. */
   toJson(listing: boolean): Json {
     const paths: string[] = [];
     const stack: Array<[Json, string]> = [];
@@ -950,7 +990,9 @@ export class Rows {
     const version = this.version === undefined ? null : intJson(this.version);
     if (listing) return { next: this.next ?? null, nodes: tops, version };
     const v = tops.pop();
-    if (!v) throw new NativeProtocolError("a node read without its node");
+    // A node read answers with one node and no next page (OliviaDB/oliviadb#952).
+    if (!v || tops.length > 0 || this.next !== undefined)
+      throw new ListingAnswerError("this answer is a listing, not one node: pass true to toJson");
     v.version = version;
     // The HTTP form: "next": {"<listing path>": "<next>"}, one member per cut listing.
     if (Object.keys(this.cuts).length) v.next = { ...this.cuts };
@@ -965,16 +1007,17 @@ type Received =
   /** The connection ended; `sent`: the request had left (else it never did: nothing was applied). */
   | { closed: string; sent: boolean };
 
-/** What a request fails with when its connection ended: a request that never left, or a read, is
- *  {@link UnavailableError} (sending it again is safe); a write that was sent may have been
- *  applied: {@link OutcomeUnknownError}. */
+function connectionClosed(detail: string): ConnectionClosedError {
+  return new ConnectionClosedError(503, { type: "unavailable", detail, retryable: false });
+}
+
+/** What a request fails with when its connection ended: one that never left is
+ *  {@link ConnectionClosedError} (this connection cannot send it); a read that was sent is a
+ *  retryable {@link UnavailableError} (spec transport-errors.md 3); a write that was sent may have
+ *  been applied: {@link OutcomeUnknownError}. */
 function lost(r: { closed: string; sent: boolean }, mutating: boolean): OliviaDbError {
-  if (!r.sent)
-    return new UnavailableError(503, {
-      type: "unavailable",
-      detail: `the connection is closed: ${r.closed}`,
-      retryable: true,
-    });
+  const again = "connect again (or use ReconnectingNativeClient)";
+  if (!r.sent) return connectionClosed(`the connection is closed: ${r.closed}; ${again}`);
   const detail = `the connection ended: ${r.closed}`;
   return mutating
     ? new OutcomeUnknownError(504, {
@@ -982,7 +1025,20 @@ function lost(r: { closed: string; sent: boolean }, mutating: boolean): OliviaDb
         detail: `${detail}; the request may have been applied: read before you write again`,
         retryable: false,
       })
-    : new UnavailableError(503, { type: "unavailable", detail, retryable: true });
+    : new UnavailableError(503, { type: "unavailable", detail: `${detail}; ${again}`, retryable: true });
+}
+
+/** An unknown outcome of the request carries its handle. */
+function carrying<T>(handle: string | undefined, p: Promise<T>): Promise<T> {
+  return p.catch((e: unknown) => {
+    if (handle !== undefined && e instanceof OutcomeUnknownError) e.problem.txn_id ??= handle;
+    throw e;
+  });
+}
+
+function checkedOutcome([st, v]: [number, Json]): Outcome {
+  if (st < 200 || st >= 300) throw OliviaDbError.of(st, v);
+  return v as unknown as Outcome;
 }
 
 /** Whether a request on this route can change data (and so may have been applied when no answer came). */
@@ -992,6 +1048,7 @@ function mutatingRoute(route: number, params: Record<string, string>): boolean {
     case 0x02:
     case 0x03:
     case 0x06:
+    case 0x09:
     case 0x0a:
     case 0x0b:
     case 0x0d:
@@ -1064,7 +1121,8 @@ export function fuzzFrames(data: Uint8Array): number {
       try {
         rows.toJson(listing);
       } catch (e) {
-        expected(e);
+        // Arbitrary rows are no node read's answer: that refusal is expected too.
+        if (!(e instanceof ListingAnswerError)) expected(e);
       }
     }
   }
@@ -1136,6 +1194,13 @@ const ALPN = "oliviadb/1";
  *  already kept (OliviaDB/oliviadb#310). */
 export const CHANGE_BUFFER = 4096;
 
+/** The credit a change stream is opened with: the most records the server sends that the reader
+ *  has not taken (spec sdk-dsl.md 8, "The consumer's pace is the only flow control"). */
+export const DEFAULT_CHANGE_CREDIT = 256;
+
+/** A READY feature of the servers that do credit (0.6.0 and later). */
+const CREDIT_FEATURE = "watch.start-ack";
+
 /** The ERROR frame body of a stream that outran its bound: status, then the problem document. */
 function overflowBody(limit: number): Uint8Array {
   const b: number[] = [503 >> 8, 503 & 255];
@@ -1192,7 +1257,7 @@ async function within<T>(
         rej(
           new UnavailableError(503, {
             type: "unavailable",
-            detail: `${what}: no answer to the connection or the handshake within ${ms} ms`,
+            detail: `${what}: timed out: no answer to the connection or the handshake within ${ms} ms`,
             retryable: true,
           }),
         );
@@ -1212,15 +1277,16 @@ async function within<T>(
   } catch (e) {
     if (e instanceof OliviaDbError || signal?.aborted) throw e;
     if (e instanceof UnavailableError) throw e;
-    // A certificate the client does not trust will not be trusted the next time either.
+    // A certificate the client does not trust, or a port that speaks another protocol, will be
+    // the same the next time.
     const untrusted = isTlsFailure(e);
-    const detail = `${what}: ${e instanceof Error ? e.message : String(e)}`;
+    const detail = `${what}: ${failureText(e)}`;
     throw new UnavailableError(
       503,
       {
         type: "unavailable",
         detail: untrusted ? `${detail} (the server's certificate is not trusted: pass caFile)` : detail,
-        retryable: !untrusted,
+        retryable: !isFinalFailure(e),
       },
       { cause: e },
     );
@@ -1262,7 +1328,10 @@ export class NativeClient {
    *  id: [number, name, type text] each (typed code reads a node of an older layout by them;
    *  never dropped, a few hundred bytes per layout). */
   private layouts = new Map<string, Array<[number, string, string]>>();
-  private buf = new Uint8Array(0);
+  private chunks: Uint8Array[] = [];
+  private have = 0;
+  /** The bytes to have before there is a frame to look at. */
+  private need = 5;
   private closedWhy: string | undefined;
   private handshake: Queue<[number, Uint8Array]> | undefined = new Queue();
   private pinger: ReturnType<typeof setInterval> | undefined;
@@ -1275,10 +1344,14 @@ export class NativeClient {
   private watching = new Map<number, Queue<Received>>();
   /** From READY: the largest frame the server accepts, and the requests in flight it accepts on
    *  a connection (the defaults are those of spec `native-protocol.md` section 3). */
-  private maxFrame = 1 << 20;
+  private maxFrame = DEFAULT_MAX_FRAME;
   private maxStreams = 1024;
   /** From READY: the server sends STARTED first on a change stream (it repeats `change_started=1`). */
   private changeStarted = false;
+  /** From READY `features`: the server has transaction handles (`txn.id`). */
+  private txnIds = false;
+  /** From READY `features`: the server holds a change stream to the credit it was given. */
+  private credit = false;
   /** Requests waiting for a free slot among `maxStreams`. */
   private slotWaiters: Array<() => void> = [];
 
@@ -1311,7 +1384,8 @@ export class NativeClient {
       } catch (e) {
         if (!isBusy(e) || performance.now() + pause > deadline) throw e;
       }
-      await new Promise<void>((res) => setTimeout(res, pause));
+      // From the upper half of the pause: callers refused together do not come back together.
+      await new Promise<void>((res) => setTimeout(res, pause / 2 + Math.random() * (pause / 2)));
       pause = Math.min(pause * 2, 1000);
     }
   }
@@ -1358,7 +1432,7 @@ export class NativeClient {
           { cause: o!.signal!.reason },
         );
       }
-      const detail = `no answer within ${limit} ms`;
+      const detail = `${this.where}timed out: no answer within ${limit} ms`;
       throw mutating
         ? new OutcomeUnknownError(504, {
             type: "outcome-unknown",
@@ -1414,12 +1488,13 @@ export class NativeClient {
     timeoutMs: number | null = CONNECT_TIMEOUT_MS,
     signal?: AbortSignal,
   ): Promise<NativeClient> {
+    warnClearText(host);
     const sock = net.connect({ host, port });
     return within(
       timeoutMs,
       () => sock,
       `${host}:${port}`,
-      NativeClient.start(sock, "connect", scheme, credential),
+      NativeClient.start(sock, "connect", scheme, credential, `${host}:${port}`),
       signal,
     );
   }
@@ -1433,7 +1508,7 @@ export class NativeClient {
    *  `timeoutMs` (default {@link CONNECT_TIMEOUT_MS}; `null`: without a limit); a connection that fails or
    *  times out rejects with {@link UnavailableError}, and an aborted `signal` rejects with its reason and
    *  closes the socket. */
-  static connectTls(
+  static async connectTls(
     host: string,
     port: number,
     scheme: string,
@@ -1442,6 +1517,9 @@ export class NativeClient {
     timeoutMs: number | null = CONNECT_TIMEOUT_MS,
     signal?: AbortSignal,
   ): Promise<NativeClient> {
+    // A CA file that cannot be read is said now, not as a node that is unavailable.
+    const { caFile, ...rest } = options;
+    if (rest.ca === undefined && caFile !== undefined) options = { ...rest, ca: readCaFile(caFile) };
     const made: { sock?: net.Socket } = {};
     return within(
       timeoutMs,
@@ -1473,7 +1551,8 @@ export class NativeClient {
       host,
       port,
       ca,
-      servername: name,
+      // RFC 6066: an IP address is not a server name (the certificate is still checked for it).
+      servername: net.isIP(name) ? undefined : name,
       ALPNProtocols: [ALPN],
       rejectUnauthorized: true,
       checkServerIdentity: (_h, cert) => tls.checkServerIdentity(name, cert),
@@ -1482,7 +1561,14 @@ export class NativeClient {
     try {
       await new Promise<void>((res, rej) => {
         sock.once("secureConnect", () => res());
-        sock.once("error", (e: Error) => rej(new Error(`${host}:${port}: TLS handshake: ${e.message}`, { cause: e })));
+        sock.once("error", (e: NodeJS.ErrnoException) => {
+          // Not reached at all: the error is the connection's, not the handshake's.
+          if (e.syscall === "connect" || e.syscall === "getaddrinfo" || e.name === "AggregateError") rej(e);
+          else {
+            const said = new Error(`TLS handshake: ${e.message}`);
+            rej(Object.assign(said, { code: e.code }));
+          }
+        });
       });
     } catch (e) {
       sock.destroy();
@@ -1490,22 +1576,26 @@ export class NativeClient {
     }
     if (sock.alpnProtocol !== ALPN) {
       sock.destroy();
-      throw new Error(`${host}:${port}: the server selected ALPN ${sock.alpnProtocol || "none"}, not ${ALPN}`);
+      throw new Error(`the server selected ALPN ${sock.alpnProtocol || "none"}, not ${ALPN}`);
     }
-    return NativeClient.start(sock, null, scheme, credential);
+    return NativeClient.start(sock, null, scheme, credential, `${host}:${port}`);
   }
 
   /** Connects over a Unix socket. */
   static connectUnix(path: string, scheme: string, credential: string): Promise<NativeClient> {
     const sock = net.connect({ path });
-    return within(CONNECT_TIMEOUT_MS, () => sock, path, NativeClient.start(sock, "connect", scheme, credential));
+    return within(CONNECT_TIMEOUT_MS, () => sock, path, NativeClient.start(sock, "connect", scheme, credential, path));
   }
+
+  /** `host:port: ` of the server, for the text of errors. */
+  private where = "";
 
   private static async start(
     sock: net.Socket,
     ready: string | null,
     scheme: string,
     credential: string,
+    where: string,
   ): Promise<NativeClient> {
     if (ready !== null) {
       await new Promise<void>((res, rej) => {
@@ -1514,11 +1604,12 @@ export class NativeClient {
       });
     }
     const c = new NativeClient(sock);
+    c.where = `${where}: `;
     // HELLO and AUTH together (spec section 3), then READY and AUTH_OK.
     const hello: number[] = [0, 1, 0, 1];
     putVarint(hello, 2);
     putLp(hello, enc.encode("client"));
-    putLp(hello, enc.encode("oliviadb-js 0.6.13"));
+    putLp(hello, enc.encode("oliviadb-js 0.7.0"));
     // STARTED, the acknowledgement of a change stream with its start position (OliviaDB/oliviadb#379).
     putLp(hello, enc.encode("change_started"));
     putLp(hello, enc.encode("1"));
@@ -1531,7 +1622,9 @@ export class NativeClient {
       const [o, body] = await c.handshake!.take();
       if (o === -1) {
         sock.destroy();
-        throw new Error(`closed during the handshake: ${text(body)}`);
+        const why = text(body);
+        const said = new Error(`closed during the handshake: ${why}`);
+        throw why.includes("TLS alert") ? Object.assign(said, { code: "OLIVIADB_TLS_ALERT" }) : said;
       }
       if (o === OP.ERROR) {
         sock.destroy();
@@ -1551,6 +1644,10 @@ export class NativeClient {
           const k = text(r.lp());
           const v = text(r.lp());
           if (k === "change_started") c.changeStarted = v === "1";
+          if (k === "features") {
+            c.credit = v.split(",").includes(CREDIT_FEATURE);
+            c.txnIds = v.split(",").includes(TXN_ID_CAPABILITY);
+          }
           if (k === "max_streams" && /^[0-9]{1,9}$/.test(v) && Number(v) > 0) c.maxStreams = Number(v);
         }
       }
@@ -1560,29 +1657,53 @@ export class NativeClient {
     return c;
   }
 
+  /** The bytes received and not yet a whole frame are kept as they came and joined once, when
+   *  the frame they start is complete. A frame longer than the connection accepts is refused at
+   *  its header (spec section 2, "The length a client accepts"). */
   private onData(d: Buffer): void {
-    const b = new Uint8Array(this.buf.length + d.length);
-    b.set(this.buf);
-    b.set(d, this.buf.length);
+    this.chunks.push(d);
+    this.have += d.length;
+    if (this.have < this.need) return;
+    const b = this.chunks.length === 1 ? this.chunks[0] : Buffer.concat(this.chunks, this.have);
     let p = 0;
+    this.need = 5;
     try {
+      // No frame is that long: a TLS alert record, the answer of a TLS port to plain bytes.
+      if (this.handshake && b.length >= 2 && b[0] === 0x15 && b[1] === 0x03)
+        throw new NativeProtocolError("the peer answered with a TLS alert (is this a TLS port? use connectTls)");
       while (b.length - p >= 4) {
         const len = new DataView(b.buffer, b.byteOffset + p, 4).getUint32(0);
         if (len < 6) throw new NativeProtocolError("a frame shorter than its header");
-        if (b.length - p < 4 + len) break;
+        if (b.length - p < 5) break;
+        const view = new DataView(b.buffer, b.byteOffset + p);
         const op = b[p + 4];
+        // READY may carry a smaller max_frame than the default. A CHANGE (two nodes) and the
+        // last ROWS frame (a tree read's cut listings) may be four times as long.
+        const long = op === OP.CHANGE || (op === OP.ROWS && (b[p + 5] & MORE) === 0);
+        const most = Math.max(this.maxFrame, DEFAULT_MAX_FRAME) * (long ? 4 : 1);
+        if (4 + len > most) {
+          throw new NativeProtocolError(`a frame of ${4 + len} bytes, above max_frame (at most ${most} here)`);
+        }
+        if (b.length - p < 4 + len) {
+          this.need = 4 + len;
+          break;
+        }
         const flags = b[p + 5];
-        const stream = new DataView(b.buffer, b.byteOffset + p + 6, 4).getUint32(0);
-        const body = b.slice(p + HEADER, p + 4 + len);
+        const stream = view.getUint32(6);
+        const body = new Uint8Array(b.subarray(p + HEADER, p + 4 + len));
         p += 4 + len;
         this.dispatch(op, flags, stream, body);
       }
     } catch (e) {
+      this.chunks = [];
+      this.have = 0;
       this.sock.destroy();
       this.onClose(String(e instanceof Error ? e.message : e));
       return;
     }
-    this.buf = b.slice(p);
+    // A copy, so that a frame already handed out does not keep the whole buffer.
+    this.chunks = p < b.length ? [new Uint8Array(b.subarray(p))] : [];
+    this.have = b.length - p;
   }
 
   /** Frames to their streams, descriptors kept in arrival order. */
@@ -1624,6 +1745,8 @@ export class NativeClient {
 
   private onClose(why: string): void {
     if (this.closedWhy !== undefined) return;
+    // During the handshake the connect's error names the address itself.
+    if (!this.handshake) why = this.where + why;
     this.closedWhy = why;
     if (this.pinger !== undefined) clearInterval(this.pinger);
     this.pinger = undefined;
@@ -1838,9 +1961,23 @@ export class NativeClient {
     }
   }
 
-  /** `POST /v1/txn`: the HTTP route's status and answer. */
+  /** `POST /v1/txn`: the HTTP route's status and answer. A transaction without an idempotency key
+   *  gets a transaction handle when the server has `txn.id`; its unknown outcome carries it. */
   txn(body: Json, o?: RequestOptions): Promise<[number, Json]> {
-    return this.json(0x04, "", {}, body, o);
+    let handle = typeof body.txn_id === "string" ? body.txn_id : undefined;
+    if (handle !== undefined) {
+      if (!this.txnIds) return Promise.reject(noTxnIds());
+    } else if (this.txnIds && body.idempotency_key === undefined && !body.lookup) {
+      handle = newTxnId(...opPaths(body));
+      body = { ...body, txn_id: handle };
+    }
+    return carrying(handle, this.json(0x04, "", {}, body, o));
+  }
+
+  /** As `OliviaDbClient.outcome`. */
+  async outcome(txnId: string, o?: RequestOptions): Promise<Outcome> {
+    if (!this.txnIds) throw noTxnIds();
+    return checkedOutcome(await this.json(0x04, "", {}, { lookup: true, txn_id: txnId }, o));
   }
 
   /** `GET /v1/aggregates/{path}` (`lookup` false) or `GET /v1/lookup/{index}` with `count=true` in
@@ -1854,6 +1991,11 @@ export class NativeClient {
    *  is sent again after a lost connection. */
   batchGet(body: Json, o?: RequestOptions): Promise<[number, Json]> {
     return this.json(0x12, "", {}, body, o);
+  }
+
+  /** `POST /v1/vector-search/{index}` (route `VECTOR_SEARCH`, spec `native-protocol.md` 4.1): a read. */
+  vectorSearch(index: string, body: Json, o?: RequestOptions): Promise<[number, Json]> {
+    return this.json(0x09, index, {}, body, o);
   }
 
   /**
@@ -1906,9 +2048,25 @@ export class NativeClient {
     return (await this.proposal("POST", `${id}/withdraw`, {}, { reason }))[1];
   }
 
-  /** `POST`, `PATCH` or `DELETE /v1/aggregates/{path}`: the status and the JSON answer. */
-  write(method: string, path: string, body: Json, o?: RequestOptions): Promise<[number, Json]> {
-    return this.json(0x05, path, { method }, body, o);
+  /** `POST`, `PATCH` or `DELETE /v1/aggregates/{path}`: the status and the JSON answer. `key`: the
+   *  idempotency key (parameter `idempotency-key`); `txnId`: the write's transaction handle
+   *  (parameter `txn-id`), a fresh one when the server has them and there is no key. */
+  write(
+    method: string,
+    path: string,
+    body: Json,
+    o?: RequestOptions,
+    key?: string,
+    txnId?: string,
+  ): Promise<[number, Json]> {
+    let handle = txnId;
+    if (handle !== undefined) {
+      if (!this.txnIds) return Promise.reject(noTxnIds());
+    } else if (this.txnIds && key === undefined) handle = newTxnId(path);
+    const params: Record<string, string> = { method };
+    if (key !== undefined) params["idempotency-key"] = key;
+    if (handle !== undefined) params["txn-id"] = handle;
+    return carrying(handle, this.json(0x05, path, params, body, o));
   }
 
   /** `GET /v1/find/{type}`: ask a node type (its path, `Customer/Card`) by the value of the
@@ -1933,7 +2091,7 @@ export class NativeClient {
   }
 
   /** Irreversibly erase an aggregate subject (admin). It needs the confirmation of another
-   *  principal with the admin profile: the first call answers `[202, {input_required,
+   *  principal with the admin scope: the first call answers `[202, {input_required,
    *  request_state}]`; after the other principal confirmed at the URL in it, call again with that
    *  `requestState` to erase. */
   aggEraseSubject(aggregate: string, subject: string, requestState?: string): Promise<[number, Json]> {
@@ -1958,16 +2116,20 @@ export class NativeClient {
 
   /** The change stream of native aggregates under `paths`, from a position (`start`, `now` or
    *  a record's): its records as they come, until the iteration stops (the stream is then
-   *  cancelled). At most `highWaterMark` frames (default {@link CHANGE_BUFFER}) are kept for a
-   *  reader that is not waiting; when it falls further behind, the iteration yields the frames
-   *  kept, then throws `OliviaDbError` 503 `change buffer full` and the stream is cancelled on the
-   *  server: open it again from the position of the last change read. The request is sent at the
+   *  cancelled). The reader's pace is the flow control: the server sends at most `buffer` records
+   *  (default {@link DEFAULT_CHANGE_CREDIT}) that have not been read, and ends a stream that reads
+   *  nothing for its `credit_timeout_ms` with 503 `stream-paused` and the position. A server older
+   *  than 0.6 does no credit: at most `highWaterMark` frames (default {@link CHANGE_BUFFER}) are
+   *  then kept for a reader that is not waiting; when it falls further behind, the iteration yields
+   *  the frames kept, then throws `OliviaDbError` 503 `change buffer full` and the stream is
+   *  cancelled on the server: open it again from the position of the last change read. This stream
+   *  is not resumed; `Db.watchStream` is. The request is sent at the
    *  first `next()`; {@link NativeClient.changesStarted} sends it at once and waits for the
    *  server's acknowledgement. */
   async *changes(
     paths: string[],
     from: string,
-    o: { signal?: AbortSignal; highWaterMark?: number } = {},
+    o: { signal?: AbortSignal; highWaterMark?: number; buffer?: number } = {},
   ): AsyncGenerator<Change> {
     const st = await this.changesStarted(paths, from, o);
     try {
@@ -1986,12 +2148,19 @@ export class NativeClient {
   async changesStarted(
     paths: string[],
     from: string,
-    o: { signal?: AbortSignal; highWaterMark?: number } = {},
+    o: { signal?: AbortSignal; highWaterMark?: number; buffer?: number } = {},
   ): Promise<ChangeStream> {
-    const [s, q] = await this.send(0x06, "", { path: paths.join(" "), from }, new Uint8Array());
-    q.limit = Math.max(1, Math.floor(o.highWaterMark ?? CHANGE_BUFFER));
+    const bound = Math.max(1, Math.floor(o.highWaterMark ?? CHANGE_BUFFER));
+    const window = this.credit
+      ? Math.max(1, Math.floor(o.buffer ?? Math.min(DEFAULT_CHANGE_CREDIT, bound)))
+      : undefined;
+    const params: Record<string, string> = { path: paths.join(" "), from };
+    if (window !== undefined) params.credit = String(window);
+    const [s, q] = await this.send(0x06, "", params, new Uint8Array());
+    // With credit the server keeps to the window; the frames of the start and the end come on top.
+    q.limit = window === undefined ? bound : Math.max(bound, window + 2);
     this.watching.set(s, q);
-    const st = new ChangeStream(this, s, q, o.signal);
+    const st = new ChangeStream(this, s, q, o.signal, window);
     if (this.changeStarted) {
       const r = await q.take();
       if ("closed" in r) {
@@ -2006,6 +2175,14 @@ export class NativeClient {
       }
     }
     return st;
+  }
+
+  /** @internal CREDIT: the server may send `n` more records on change stream `s`. */
+  grantChange(s: number, n: number): void {
+    if (this.closedWhy !== undefined) return;
+    const b: number[] = [];
+    putVarint(b, n);
+    this.sock.write(frame(OP.CREDIT, s, Uint8Array.from(b)));
   }
 
   /** @internal Ends a change stream: cancels it on the server unless it ended itself. */
@@ -2089,7 +2266,12 @@ export class ChangeStream implements AsyncIterableIterator<Change> {
   private readonly s: number;
   private readonly q: Queue<Received>;
   private readonly signal: AbortSignal | undefined;
-  constructor(c: NativeClient, s: number, q: Queue<Received>, signal?: AbortSignal) {
+  /** The credit the stream was opened with (undefined: the server does none), and the records
+   *  read since the last grant. */
+  private readonly window: number | undefined;
+  private taken = 0;
+  constructor(c: NativeClient, s: number, q: Queue<Received>, signal?: AbortSignal, window?: number) {
+    this.window = window;
     this.c = c;
     this.s = s;
     this.q = q;
@@ -2113,7 +2295,13 @@ export class ChangeStream implements AsyncIterableIterator<Change> {
         this.#end(false);
         throw lost(r, false);
       }
-      if (r.op === OP.CHANGE) return { done: false, value: new Change(r.body, r.descs) };
+      if (r.op === OP.CHANGE) {
+        if (this.window !== undefined && ++this.taken >= Math.max(1, this.window >> 1)) {
+          this.c.grantChange(this.s, this.taken);
+          this.taken = 0;
+        }
+        return { done: false, value: new Change(r.body, r.descs) };
+      }
       if (r.op === OP.STARTED) continue;
       if (r.op === OP.END) {
         this.#end(true);
@@ -2231,6 +2419,13 @@ export class Change {
  * rejects with {@link OutcomeUnknownError}: read before you write again. A refusal by the server
  * (conflict, not found, ...) is not sent again.
  */
+/** How long a {@link ReconnectingNativeClient} tries a request again: at least `retryForMs`
+ *  (default 15 s) and `retries` (default 3) rounds of the nodes. */
+export interface NativeRetry {
+  retryForMs?: number;
+  retries?: number;
+}
+
 export class ReconnectingNativeClient {
   private cur: NativeClient | undefined;
   private connecting: Promise<NativeClient> | undefined;
@@ -2240,9 +2435,18 @@ export class ReconnectingNativeClient {
   /** @param connector makes a connection: `() => NativeClient.connectTcp(host, port, "token", key)`,
    *  or one that tries the nodes of an HA pair in order. */
   private readonly connector: () => Promise<NativeClient>;
-  constructor(connector: () => Promise<NativeClient>) {
+  constructor(connector: () => Promise<NativeClient>, retry: NativeRetry = {}) {
     this.connector = connector;
+    this.retryForMs = retry.retryForMs ?? RETRY_FOR_MS;
+    this.retries = retry.retries ?? 3;
   }
+
+  /** How long, and for how many rounds of the nodes, a request is tried again. */
+  private retryForMs: number;
+  private retries: number;
+  private nodes = 1;
+  /** Makes the next connection start at the next node. */
+  private advance: () => void = () => {};
 
   /** Plain TCP to `nodes` (`host:port` each), tried in order, the one that answered last first. A node
    *  that does not connect and answer the handshake within `timeoutMs` is given up and the next tried. */
@@ -2251,8 +2455,9 @@ export class ReconnectingNativeClient {
     scheme: string,
     credential: string,
     timeoutMs: number | null = CONNECT_TIMEOUT_MS,
+    retry: NativeRetry = {},
   ): ReconnectingNativeClient {
-    return ReconnectingNativeClient.over(nodes, (host, port) =>
+    return ReconnectingNativeClient.over(nodes, retry, (host, port) =>
       NativeClient.connectTcp(host, port, scheme, credential, timeoutMs),
     );
   }
@@ -2265,20 +2470,26 @@ export class ReconnectingNativeClient {
     credential: string,
     options: TlsOptions = {},
     timeoutMs: number | null = CONNECT_TIMEOUT_MS,
+    retry: NativeRetry = {},
   ): ReconnectingNativeClient {
-    return ReconnectingNativeClient.over(nodes, (host, port) =>
+    // A CA file that cannot be read is said now, not as a node that is unavailable.
+    const { caFile, ...rest } = options;
+    if (rest.ca === undefined && caFile !== undefined) options = { ...rest, ca: readCaFile(caFile) };
+    return ReconnectingNativeClient.over(nodes, retry, (host, port) =>
       NativeClient.connectTls(host, port, scheme, credential, options, timeoutMs),
     );
   }
 
   private static over(
     nodes: string[],
+    retry: NativeRetry,
     connect: (host: string, port: number) => Promise<NativeClient>,
   ): ReconnectingNativeClient {
     if (nodes.length === 0) throw new RangeError("no nodes");
     let good = 0;
-    return new ReconnectingNativeClient(async () => {
+    const client = new ReconnectingNativeClient(async () => {
       let last: unknown;
+      let final: unknown; // spec 2.1: stays the answer after one pass
       for (let k = 0; k < nodes.length; k++) {
         const i = (good + k) % nodes.length;
         const at = nodes[i].lastIndexOf(":");
@@ -2288,10 +2499,16 @@ export class ReconnectingNativeClient {
           return c;
         } catch (e) {
           last = e;
+          if (e instanceof OliviaDbError && !e.retryable) final = e;
         }
       }
-      throw last;
+      throw final ?? last;
     });
+    client.retryForMs = retry.retryForMs ?? RETRY_FOR_MS;
+    client.retries = retry.retries ?? 3;
+    client.nodes = nodes.length;
+    client.advance = () => (good = (good + 1) % nodes.length);
+    return client;
   }
 
   /** Consecutive failed connects; 0 after a success. */
@@ -2304,8 +2521,7 @@ export class ReconnectingNativeClient {
 
   /** The connection requests go through now, made when there is none or it has ended. */
   async connection(): Promise<NativeClient> {
-    if (this.closedByClient)
-      throw new UnavailableError(503, { type: "unavailable", detail: "the client is closed", retryable: true });
+    if (this.closedByClient) throw connectionClosed("the client is closed");
     if (this.cur !== undefined && !this.cur.closed) return this.cur;
     this.connecting ??= this.backoff()
       .then(() => this.connector())
@@ -2340,10 +2556,10 @@ export class ReconnectingNativeClient {
     return this.connecting;
   }
 
-  /** The wait before a connect that follows failed ones: 50 ms, doubling, at most 2 s. */
+  /** The wait before a connect that follows failed ones: 50 ms, doubling, at most 1 s. */
   private async backoff(): Promise<void> {
     if (this.failures === 0) return;
-    const ms = Math.min(2000, 50 * 2 ** Math.min(this.failures - 1, 6));
+    const ms = Math.min(1000, 50 * 2 ** Math.min(this.failures - 1, 6));
     await new Promise<void>((r) => {
       const t = setTimeout(r, ms);
       // A caller is waiting for this connect: the wait keeps the process alive, as the request it
@@ -2370,19 +2586,40 @@ export class ReconnectingNativeClient {
     return this;
   }
 
-  private async call<T>(f: (c: NativeClient) => Promise<T>): Promise<T> {
-    const c = await this.connection();
-    try {
-      return await f(c);
-    } catch (e) {
-      // Unavailable on a connection that ended: a request that never left, or a read that got no
-      // answer (the client's own errors, marked retryable), or a refusal the server marked
-      // retryable. A refusal without that mark (503, retryable false) was answered: it is
-      // thrown even when the server then closed the connection. A write that was sent is
-      // OutcomeUnknownError and is not sent again.
-      if (e instanceof UnavailableError && e.retryable && c.closed && !this.closedByClient)
-        return f(await this.connection());
-      throw e;
+  private async call<T>(f: (c: NativeClient) => Promise<T>, keyed = false): Promise<T> {
+    const deadline = Date.now() + this.retryForMs;
+    const budget = this.retries * this.nodes;
+    // A keyed write whose answer was lost: it goes again under its key (the server replays the
+    // stored result when the first copy committed), and whatever then ends the retries without an
+    // answer is an unknown outcome.
+    let unknown: OutcomeUnknownError | undefined;
+    for (let attempt = 1; ; attempt++) {
+      let c: NativeClient | undefined;
+      let last: OliviaDbError;
+      try {
+        c = await this.connection();
+        return await f(c);
+      } catch (e) {
+        if (e instanceof OutcomeUnknownError && keyed && !this.closedByClient) last = unknown ??= e;
+        // A connection that ended (ConnectionClosedError) takes a new one; a refusal is sent
+        // again only where the server marked it retryable.
+        else if (
+          e instanceof UnavailableError &&
+          (e.retryable || e instanceof ConnectionClosedError) &&
+          !this.closedByClient
+        )
+          last = e;
+        else throw e;
+      }
+      if (attempt > budget && Date.now() >= deadline) throw unknown ?? last;
+      if (c !== undefined) {
+        // Another node, if there is one; the requests in flight on this connection stay on it.
+        if (this.cur === c) {
+          this.cur = undefined;
+          this.advance();
+        }
+        await new Promise<void>((r) => setTimeout(r, Math.min(1000, 50 * 2 ** Math.min(attempt - 1, 6))));
+      }
     }
   }
 
@@ -2399,7 +2636,11 @@ export class ReconnectingNativeClient {
     return this.call((c) => c.search(aggregate, body, o));
   }
   txn(body: Json, o?: RequestOptions): Promise<[number, Json]> {
-    return this.call((c) => c.txn(body, o));
+    return this.call((c) => c.txn(body, o), body.idempotency_key !== undefined);
+  }
+  /** As `OliviaDbClient.outcome`. */
+  outcome(txnId: string, o?: RequestOptions): Promise<Outcome> {
+    return this.call((c) => c.outcome(txnId, o), true);
   }
   /** `count=true` read of a listing or (`lookup`) an index, as {@link NativeClient.count}; a read, sent again on a new connection. */
   count(lookup: boolean, path: string, params: Record<string, string>, o?: RequestOptions): Promise<[number, Json]> {
@@ -2408,16 +2649,36 @@ export class ReconnectingNativeClient {
   batchGet(body: Json, o?: RequestOptions): Promise<[number, Json]> {
     return this.call((c) => c.batchGet(body, o));
   }
-  write(method: string, path: string, body: Json, o?: RequestOptions): Promise<[number, Json]> {
-    return this.call((c) => c.write(method, path, body, o));
+
+  vectorSearch(index: string, body: Json, o?: RequestOptions): Promise<[number, Json]> {
+    return this.call((c) => c.vectorSearch(index, body, o));
   }
-  /** The change stream on one connection: it does not resume on another after a restart. */
+  write(
+    method: string,
+    path: string,
+    body: Json,
+    o?: RequestOptions,
+    key?: string,
+    txnId?: string,
+  ): Promise<[number, Json]> {
+    return this.call((c) => c.write(method, path, body, o, key, txnId), key !== undefined);
+  }
+  /** The change stream on one connection: it does not resume on another after a restart
+   *  (`Db.watchStream` does). */
   async *changes(
     paths: string[],
     from: string,
-    o: { signal?: AbortSignal; highWaterMark?: number } = {},
+    o: { signal?: AbortSignal; highWaterMark?: number; buffer?: number } = {},
   ): AsyncGenerator<Change> {
     yield* (await this.connection()).changes(paths, from, o);
+  }
+  /** {@link NativeClient.changesStarted} on the current connection, connecting first if needed. */
+  async changesStarted(
+    paths: string[],
+    from: string,
+    o: { signal?: AbortSignal; highWaterMark?: number; buffer?: number } = {},
+  ): Promise<ChangeStream> {
+    return (await this.connection()).changesStarted(paths, from, o);
   }
   layoutFields(id: string): ReadonlyArray<readonly [number, string, string]> | undefined {
     return this.cur?.layoutFields(id);
@@ -2452,3 +2713,5 @@ export class ReconnectingNativeClient {
     return this;
   }
 }
+
+brandErrors({ NativeProtocolError });

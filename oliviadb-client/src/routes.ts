@@ -23,6 +23,11 @@ const READ_POSTS: ReadonlySet<string> = new Set([
   "/v1/state/list",
   "/v1/state/namespaces",
   "/v1/state/search",
+  // The Mem0-compatible searches and listings (`POST /v1/memories/` adds: not one of them).
+  "/v2/memories/",
+  "/v2/memories/search/",
+  "/v3/memories/",
+  "/v3/memories/search/",
 ]);
 
 /** Whether a request cannot change anything. */

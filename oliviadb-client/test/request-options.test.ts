@@ -7,6 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbClient, OutcomeUnknownError, UnavailableError } from "../src/index.ts";
 import { Db, Path, V, type CanGet, type CanUpdate } from "../src/dsl.ts";
+import { noTxnIds } from "./no-txn-ids.ts";
 
 const shelf = {
   type: "Shelf",
@@ -42,7 +43,7 @@ function hanging() {
   const client = new OliviaDbClient({
     baseUrl: ["http://a.invalid", "http://b.invalid"],
     apiKey: "k",
-    fetch,
+    fetch: noTxnIds(fetch),
     retries: 0,
     retryForMs: 0,
   });

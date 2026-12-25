@@ -22,6 +22,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { OliviaDbError } from "@olivia-db/client";
 import type { HttpTransport } from "@olivia-db/client/dsl";
+import { isMuslRefusal, NO_MUSL_LIBRARY } from "./musl.ts";
 
 /** The C ABI version of the library this binding was written for. */
 export const ABI_VERSION = 1;
@@ -84,7 +85,9 @@ function load(): Addon {
     // dlopen takes any file name; the core's library is named liboliviadb_embedded_node.<so|dylib>.
     process.dlopen(mod, file);
   } catch (e) {
-    throw new EmbeddedError(`oliviadb embedded: cannot load ${file}: ${(e as Error).message}`);
+    const why = (e as Error).message;
+    const sentence = isMuslRefusal(why) ? `${NO_MUSL_LIBRARY} ` : "";
+    throw new EmbeddedError(`oliviadb embedded: ${sentence}cannot load ${file}: ${why}`, { cause: e });
   }
   const addon = mod.exports;
   const v = addon.abiVersion();

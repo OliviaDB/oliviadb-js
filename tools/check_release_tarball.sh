@@ -13,6 +13,17 @@ w=oliviadb-client
 npm pack --workspace "$w" --pack-destination dist >/dev/null
 f=$(sh tools/release_tarball.sh "$w")
 case "$f" in ./*) ;; *) echo "release_tarball prints $f: npm needs a path that starts with ./"; rm -f "$f"; exit 1 ;; esac
-out=$(npm publish --dry-run --access public "$f" 2>&1) || { echo "$out"; rm -f "$f"; [ $made = 1 ] && rmdir dist 2>/dev/null; echo "npm publish --dry-run $f failed"; exit 1; }
+v=$(node -p "require('./$w/package.json').version")
+note="accepts $f"
+if ! out=$(npm publish --dry-run --access public "$f" 2>&1); then
+  # On a trunk the version is the one already released until the next release bumps it: npm then read the
+  # tarball (the path is right) and refuses only the number. Not on a release tag, and nothing else.
+  if ! git describe --exact-match --tags HEAD >/dev/null 2>&1 && [ "${GITHUB_REF_TYPE:-}" != tag ] \
+    && printf '%s\n' "$out" | grep -qF "You cannot publish over the previously published versions: $v."; then
+    note="read $f; $v is already published (not a release tag)"
+  else
+    echo "$out"; rm -f "$f"; [ $made = 1 ] && rmdir dist 2>/dev/null; echo "npm publish --dry-run $f failed"; exit 1
+  fi
+fi
 rm -f "$f"; [ $made = 1 ] && rmdir dist 2>/dev/null || true
-echo "release tarball path: npm publish --dry-run accepts $f"
+echo "release tarball path: npm publish --dry-run $note"

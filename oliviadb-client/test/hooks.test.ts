@@ -60,7 +60,8 @@ test("a node that cannot be reached is a retry on the next one, at once", async 
 });
 
 test("onReconnected hears a connect that failed, with the failures before it", async () => {
-  const rc = new ReconnectingNativeClient(() => Promise.reject(new Error("down")));
+  // One attempt per call: the hook hears each connect.
+  const rc = new ReconnectingNativeClient(() => Promise.reject(new Error("down")), { retryForMs: 0, retries: 0 });
   const seen: Array<[number, boolean]> = [];
   rc.onReconnected((e) => seen.push([e.failures, e.error !== undefined]));
   await assert.rejects(rc.get("Shelf/x"), UnavailableError);

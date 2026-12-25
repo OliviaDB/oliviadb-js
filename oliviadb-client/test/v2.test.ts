@@ -276,3 +276,25 @@ test("a find reads hits with and without a root", () => {
   assert.throws(() => f.answer({ index: "x" }), /results/);
   assert.throws(() => new Find("T", ["a", "b"], ["1"], (n) => n), /one value/);
 });
+
+// OliviaDB/oliviadb#341: `private` and the `mode` parameter are TypeScript checks only; plain
+// JavaScript must meet the same refusals.
+test("Decimal: no public constructor and a rounding mode is required at run time", () => {
+  const D = Decimal as unknown as new (u: bigint, s: number) => Decimal;
+  assert.throws(() => new D(5n, -2), /no public constructor/);
+  const d = Decimal.parse("1.005") as unknown as { rescale(s: number, m?: string): Decimal };
+  assert.throws(() => d.rescale(2), /rounding mode/);
+  assert.throws(() => d.rescale(2, "nearest"), /rounding mode/);
+  assert.equal(Decimal.parse("1.005").rescale(2, "half-up").toString(), "1.01");
+});
+
+// OliviaDB/oliviadb#341: `fromDigits` must refuse negative, non-integer and over-wide scales and
+// overly long digit strings instead of producing an impossible decimal.
+test("Decimal.fromDigits refuses negative, fractional, NaN and over-wide scales", () => {
+  for (const badScale of [-2, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    assert.throws(() => Decimal.fromDigits(false, "5", badScale), RangeError, String(badScale));
+  }
+  assert.throws(() => Decimal.fromDigits(false, "5", 64), /63 digits/);
+  assert.throws(() => Decimal.fromDigits(false, "0".repeat(200), 0), /63 digits/);
+  assert.equal(Decimal.fromDigits(true, "5", 2).toString(), "-0.05");
+});

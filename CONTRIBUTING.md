@@ -6,6 +6,8 @@
 ./check.sh     # npm ci, build, tsc, ESLint, Prettier, the client's and the adapters' tests against a live server, package contents
 ```
 
+Before a push and before a release the checks run with `OLIVIADB_REQUIRE_LIVE=1 OLIVIADB_IMAGE=<image of the core under test>`: a test that is skipped then makes the run red, unless `tools/allowed-skips.txt` names it with its reason. OLIVIADB_PYTHON names an interpreter with `oliviadb-langgraph` installed, for the tests across the two languages.
+
 The packages are npm workspaces (`oliviadb-client`, `adapters/*`); Node 22.18 or later
 (the tests run `.ts` files directly). Single steps:
 

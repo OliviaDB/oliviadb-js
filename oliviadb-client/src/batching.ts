@@ -68,7 +68,12 @@ export async function sendBatch(
         todo.splice(i, 1, ...parts.map(([x, y]): [number, number] => [s + x, s + y]));
         continue;
       }
-      if (e - s > 1 && error instanceof OliviaDbError && error.status === 413 && error.type.endsWith("txn-too-large")) {
+      if (
+        e - s > 1 &&
+        error instanceof OliviaDbError &&
+        error.status === 413 &&
+        /(txn|body)-too-large$/.test(error.type)
+      ) {
         const mid = s + Math.ceil((e - s) / 2);
         todo.splice(i, 1, [s, mid], [mid, e]);
         continue;

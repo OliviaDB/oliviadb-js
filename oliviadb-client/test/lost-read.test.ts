@@ -9,9 +9,14 @@ import http from "node:http";
 import net from "node:net";
 import { OliviaDbClient, OutcomeUnknownError, UnavailableError } from "../src/index.ts";
 import { isRead } from "../src/routes.ts";
+import { Db2, Find, type NodeKey } from "../src/v2.ts";
 
 /** The `POST` routes of the API description that change something. */
 const WRITES = new Set([
+  "/v1/feedback/",
+  "/v1/memories/",
+  "/v3/memories/add/",
+  "/mcp",
   "/v1/admin/aggregates/erase",
   "/v1/admin/aggregates:erase",
   "/v1/admin/bulk/load",
@@ -73,10 +78,12 @@ async function node(answers: boolean): Promise<{ url: string; paths: string[]; c
   const srv = http.createServer((req, res) => {
     req.resume();
     req.on("end", () => {
-      paths.push(req.url!);
-      if (!answers) return void req.socket.destroy();
+      // A write asks for the capabilities first (transaction handles): answered, not counted.
+      const caps = req.url === "/v1/capabilities";
+      if (!caps) paths.push(req.url!);
+      if (!answers && !caps) return void req.socket.destroy();
       res.writeHead(200, { "content-type": "application/json", connection: "close" });
-      res.end(JSON.stringify({ ok: true, items: [], namespaces: [] }));
+      res.end(JSON.stringify({ ok: true, items: [], namespaces: [], features: ["txn.id"] }));
     });
   });
   await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
@@ -134,6 +141,26 @@ test("the read methods are sent again", async () => {
   }
 });
 
+test("the reads of API 2 are sent again", async () => {
+  const key: NodeKey = { tpath: "Customer", wire: { id: "1" } };
+  const read = { fromWire: (v: unknown) => v };
+  const calls: [string, (db: Db2) => Promise<unknown>][] = [
+    ["get", (db) => db.get(read, key)],
+    ["getVersioned", (db) => db.getVersioned(read, key)],
+    ["getMany", (db) => db.getMany(read, [[key]])],
+    ["lookup", (db) => db.lookup(read, "by_id", ["1"])],
+    ["find", (db) => db.find(new Find("Customer", ["id"], ["1"], (n) => n))],
+    ["outcome", (db) => db.outcome("h")],
+  ];
+  for (const [name, call] of calls) {
+    await pair([false, true], async (c, [down, up]) => {
+      // The stand-in answer has no members of the real one.
+      await call(new Db2(c)).catch((e) => assert.ok(!(e instanceof OutcomeUnknownError), `${name}: ${String(e)}`));
+      assert.deepEqual([down.paths.length, up.paths.length], [1, 1], name);
+    });
+  }
+});
+
 test("a write that got no answer is an unknown outcome and is not sent again", async () => {
   for (const template of WRITES) {
     const path = template.replace(/\{\w+\}/g, "x");
@@ -158,4 +185,10 @@ test("every POST route of the server is a read or a write", { skip: !server && "
   } finally {
     c.close();
   }
+});
+
+test("the Mem0-compatible searches and listings are reads, the adds are not (OliviaDB/oliviadb#1011)", () => {
+  for (const p of ["/v3/memories/search/", "/v2/memories/search/", "/v3/memories/?page=2", "/v2/memories/"])
+    assert.equal(isRead("POST", p), true, p);
+  for (const p of ["/v3/memories/add/", "/v1/memories/"]) assert.equal(isRead("POST", p), false, p);
 });

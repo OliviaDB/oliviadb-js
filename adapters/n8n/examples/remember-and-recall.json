@@ -1,0 +1,79 @@
+[
+  {
+    "id": "oliviadbExample1",
+    "name": "OliviaDB: remember, recall, state",
+    "active": false,
+    "nodes": [
+      {
+        "id": "1",
+        "name": "Start",
+        "type": "n8n-nodes-base.manualTrigger",
+        "typeVersion": 1,
+        "position": [0, 0],
+        "parameters": {}
+      },
+      {
+        "id": "2",
+        "name": "Remember",
+        "type": "n8n-nodes-oliviadb.oliviaDb",
+        "typeVersion": 1,
+        "position": [220, 0],
+        "parameters": {
+          "resource": "memory",
+          "operation": "remember",
+          "text": "Ann is allergic to peanuts.",
+          "thread": "n8n-example",
+          "stepId": "n8n-example-1",
+          "entities": "Ann"
+        },
+        "credentials": { "oliviaDbApi": { "id": "oliviadbExample", "name": "OliviaDB" } }
+      },
+      {
+        "id": "3",
+        "name": "Put",
+        "type": "n8n-nodes-oliviadb.oliviaDb",
+        "typeVersion": 1,
+        "position": [440, 0],
+        "parameters": {
+          "resource": "state",
+          "operation": "put",
+          "namespace": "users/ann",
+          "key": "diet",
+          "value": "{\"note\": \"no peanuts\"}",
+          "index": "note"
+        },
+        "credentials": { "oliviaDbApi": { "id": "oliviadbExample", "name": "OliviaDB" } }
+      },
+      {
+        "id": "4",
+        "name": "Search",
+        "type": "n8n-nodes-oliviadb.oliviaDb",
+        "typeVersion": 1,
+        "position": [660, 0],
+        "parameters": {
+          "resource": "state",
+          "operation": "search",
+          "namespace": "users/ann",
+          "searchQuery": "peanuts"
+        },
+        "credentials": { "oliviaDbApi": { "id": "oliviadbExample", "name": "OliviaDB" } }
+      },
+      {
+        "id": "5",
+        "name": "Recall",
+        "type": "n8n-nodes-oliviadb.oliviaDb",
+        "typeVersion": 1,
+        "position": [880, 0],
+        "parameters": { "resource": "memory", "operation": "recall", "query": "What must Ann not eat?" },
+        "credentials": { "oliviaDbApi": { "id": "oliviadbExample", "name": "OliviaDB" } }
+      }
+    ],
+    "connections": {
+      "Start": { "main": [[{ "node": "Remember", "type": "main", "index": 0 }]] },
+      "Remember": { "main": [[{ "node": "Put", "type": "main", "index": 0 }]] },
+      "Put": { "main": [[{ "node": "Search", "type": "main", "index": 0 }]] },
+      "Search": { "main": [[{ "node": "Recall", "type": "main", "index": 0 }]] }
+    },
+    "settings": {}
+  }
+]

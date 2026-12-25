@@ -275,10 +275,13 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     const wantNs = config?.configurable?.checkpoint_ns as string | undefined;
     const wantId = config?.configurable ? getCheckpointId(config) : "";
     const beforeId = options?.before ? getCheckpointId(options.before) : "";
-    let threads: string[];
     const one = config?.configurable?.thread_id as string | undefined;
     if (one !== undefined) {
       checkKey("thread_id", one); // refused as getTuple and put refuse it, not an empty answer after a request
+    }
+    if (limit !== undefined && limit <= 0) return;
+    let threads: string[];
+    if (one !== undefined) {
       threads = [one];
     } else {
       const set = new Set<string>();
@@ -291,32 +294,54 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
       }
       threads = [...set].sort();
     }
+    // With a filter and a limit, read full checkpoint pages so non-matching steps are not fetched
+    // in tiny pages; without a filter, page by `limit` and start at `beforeId` (#430, #883).
+    const pageSize = !filter && limit !== undefined ? Math.max(1, Math.min(limit, 1000)) : 1000;
     const scan = async function* (this: OliviaDBSaver, thread: string) {
       const spaces: string[] = [];
-      for await (const n of this.client.iterStateNamespaces({ prefix: this.p("ckpt", thread) }))
-        spaces.push(n[n.length - 1]);
+      if (wantNs !== undefined) {
+        spaces.push(enc(wantNs)); // named: no listing of the namespaces
+      } else {
+        for await (const n of this.client.iterStateNamespaces({ prefix: this.p("ckpt", thread) }))
+          spaces.push(n[n.length - 1]);
+      }
       for (const e of spaces) {
         const ns = dec(e);
-        if (wantNs !== undefined && ns !== wantNs) continue;
-        for await (const item of this.client.iterStateList(this.p("ckpt", thread, e), { reverse: true })) {
-          const cid = item.key;
-          if (wantId && cid !== wantId) continue;
-          if (beforeId && cid >= beforeId) continue;
+        if (wantId) {
+          if (beforeId && wantId >= beforeId) continue;
+          const item = await this.client.stateGet(this.p("ckpt", thread, e), wantId);
+          if (!item) continue;
           if (filter) {
             const md = (await this.load((item.value as { m: Stored }).m, thread, ns)) as Record<string, unknown>;
             if (!Object.entries(filter).every(([k, v]) => JSON.stringify(md[k]) === JSON.stringify(v))) continue;
           }
           yield { thread, ns, item };
+          continue;
+        }
+        let after: string | undefined = beforeId || undefined;
+        while (true) {
+          const r = await this.client.stateListPage(this.p("ckpt", thread, e), {
+            after,
+            limit: pageSize,
+            reverse: true,
+          });
+          for (const item of r.items) {
+            if (beforeId && item.key >= beforeId) continue;
+            if (filter) {
+              const md = (await this.load((item.value as { m: Stored }).m, thread, ns)) as Record<string, unknown>;
+              if (!Object.entries(filter).every(([k, v]) => JSON.stringify(md[k]) === JSON.stringify(v))) continue;
+            }
+            yield { thread, ns, item };
+          }
+          if (!r.next || r.items.length === 0) break;
+          after = r.next;
         }
       }
     }.bind(this);
     if (one !== undefined) {
       for await (const c of scan(one)) {
-        if (limit !== undefined) {
-          if (limit <= 0) return;
-          limit--;
-        }
         yield await this.tuple(c.thread, c.ns, c.item);
+        if (limit !== undefined && --limit <= 0) return;
       }
       return;
     }

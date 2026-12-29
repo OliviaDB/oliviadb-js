@@ -21,3 +21,21 @@ const OUTCOMES = new Map<string, Outcome>([
 export function outcomeOf(op: string): Outcome {
   return OUTCOMES.get(op) ?? op;
 }
+
+/** What the value of a committed write throws when it cannot be read: the decode error's type, with a
+ *  text that says the write is done. */
+export function committedUnreadable(error: unknown, version: bigint | { toString(): string } | undefined): Error {
+  const at = version === undefined ? "" : ` at version ${version.toString()}`;
+  const said = error instanceof Error ? error.message : String(error);
+  const text = `the change is committed${at} and must not be repeated; its returned value cannot be read: ${said}`;
+  const Kind = (error instanceof Error ? error.constructor : Error) as new (message: string) => Error;
+  let told: Error | undefined;
+  try {
+    told = new Kind(text);
+  } catch {
+    // a class that is not made from a message
+  }
+  if (told?.message !== text) told = new Error(text);
+  told.cause = error;
+  return told;
+}

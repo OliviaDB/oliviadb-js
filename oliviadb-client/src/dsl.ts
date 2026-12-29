@@ -31,6 +31,7 @@
  * was read, and `getCuts` returns the cut listings and where each goes on.
  */
 
+import { committedUnreadable } from "./outcome.ts";
 import { brandErrors } from "./brand.ts";
 import { sendBatch } from "./batching.ts";
 import { type Outcome as NodeOutcome, outcomeOf } from "./outcome.ts";
@@ -3527,13 +3528,17 @@ export class Returning<M> {
     Object.values(this.type.key).forEach((def, i) => {
       key[def.name] = decodeURIComponent(parts[i] ?? "");
     });
-    return decode(this.type, {
-      type: typeName(this.type.type),
-      path: w.paths[this.op] ?? this.path,
-      key,
-      fields: values,
-      layout: this.type.layout,
-    });
+    try {
+      return decode(this.type, {
+        type: typeName(this.type.type),
+        path: w.paths[this.op] ?? this.path,
+        key,
+        fields: values,
+        layout: this.type.layout,
+      });
+    } catch (error) {
+      throw committedUnreadable(error, w.version); // the write is done
+    }
   }
 }
 

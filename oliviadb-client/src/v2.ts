@@ -8,7 +8,7 @@
 import { brandErrors } from "./brand.ts";
 import type { Outcome } from "./index.ts";
 import { cutKeyed, sendBatch } from "./batching.ts";
-import { type Outcome as NodeOutcome, outcomeOf } from "./outcome.ts";
+import { committedUnreadable, type Outcome as NodeOutcome, outcomeOf } from "./outcome.ts";
 import type { BatchResult } from "./batching.ts";
 import type { ItemOutcome } from "./dsl.ts";
 import { ConditionFailedError, OliviaDbError, OutcomeUnknownError } from "./index.ts";
@@ -967,7 +967,26 @@ export class Written2 {
     if (r === undefined || r.values === undefined)
       throw new DecodeError(`operation ${h.index} answered no values (ask for returning)`);
     const last = h.keys[h.keys.length - 1];
-    return h.read.fromWire({ key: r.path !== undefined ? keyOfPath(last, r.path) : last.wire, fields: r.values });
+    try {
+      return h.read.fromWire({ key: r.path !== undefined ? keyOfPath(last, r.path) : last.wire, fields: r.values });
+    } catch (error) {
+      throw committedUnreadable(error, this.version); // the write is done
+    }
+  }
+}
+
+/** The answer of one write with `returning`. The write is committed: a node that cannot be read throws
+ *  from `value`, not from the write. */
+function returned<T>(written: Written2, h: Handle<T> | undefined): { written: Written2; value: T | undefined } {
+  try {
+    return { written, value: h ? written.get(h) : undefined };
+  } catch (error) {
+    return {
+      written,
+      get value(): T {
+        throw error;
+      },
+    };
   }
 }
 
@@ -2344,7 +2363,7 @@ export class Db2 {
       },
       { idempotencyKey, txnId },
     );
-    return { written, value: h ? written.get(h) : undefined };
+    return returned(written, h);
   }
 
   /** One update; with `returning` a read class, `value` of the answer is the node as that type. */
@@ -2361,7 +2380,7 @@ export class Db2 {
       },
       { idempotencyKey: g.idempotencyKey, txnId: g.txnId },
     );
-    return { written, value: h ? written.get(h) : undefined };
+    return returned(written, h);
   }
 
   /** Delete the node at `keys` in a single-operation transaction (`ifExists: true` ignores 404). */

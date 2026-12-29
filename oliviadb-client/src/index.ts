@@ -688,6 +688,23 @@ export function noTxnIds(): OliviaDbError {
   });
 }
 
+/** The JSON of a 2xx answer. A write whose answer cannot be read has an unknown outcome.
+ *  @internal */
+export function answerOf(method: string, path: string, text: string, parse: (t: string) => unknown): unknown {
+  if (!text) return {};
+  try {
+    return parse(text);
+  } catch (cause) {
+    if (isRead(method, path)) throw cause;
+    const why = `${method} ${pathTemplate(path)}: the answer cannot be read`;
+    throw transportError(
+      "outcome-unknown",
+      `${why}; the request may have been applied: read before you write again`,
+      cause,
+    );
+  }
+}
+
 function transportError(cls: "unavailable" | "outcome-unknown", detail: string, cause: unknown): OliviaDbError {
   const tls = isTlsFailure(cause);
   return cls === "unavailable"
@@ -1454,6 +1471,11 @@ export class OliviaDbClient {
         if (firstUnknown !== undefined) throw unknown(`${firstUnknown}, then no token for the next copy`, e);
         throw e;
       }
+      // The caller gave up between two copies: nothing more is sent.
+      if (o?.signal?.aborted) {
+        if (firstUnknown !== undefined) throw unknown(`${firstUnknown}, then the caller gave up`, o.signal.reason);
+        throw o.signal.reason;
+      }
       const h = this.headers(auth, sentBody ? { "content-type": "application/json", ...sentExtra } : sentExtra, tp);
       let r: Response;
       let text = "";
@@ -1476,8 +1498,12 @@ export class OliviaDbClient {
         const late = signal?.aborted && !o?.signal?.aborted;
         const reason = late ? `timed out: no answer within ${limit} ms` : failureText(err);
         const why = `${address(base)}: ${reason}`;
-        // The caller gave up: no retry, and a read ends with the caller's own reason.
-        if (o?.signal?.aborted && !(sent && !resend)) throw o.signal.reason;
+        // The caller gave up: no retry. A read ends with the caller's own reason; a write that was sent,
+        // under an idempotency key too, has an unknown outcome.
+        if (o?.signal?.aborted) {
+          if (!isRead(method, path) && (sent || firstUnknown !== undefined)) throw unknown(why, err);
+          throw o.signal.reason;
+        }
         if (sent && !resend) throw unknown(why, err);
         if (sent && !isRead(method, path)) firstUnknown ??= "the first copy got no answer";
         // A node that is down, or a read that got no answer: the next node (only when there is
@@ -1591,8 +1617,7 @@ export class OliviaDbClient {
     o?: RequestOptions,
   ): Promise<T> {
     const r = await this.send(method, path, body, extra, resend, o);
-    const t = r.text;
-    return (t ? JSON.parse(t) : {}) as T;
+    return answerOf(method, path, r.text, JSON.parse) as T;
   }
 
   /**

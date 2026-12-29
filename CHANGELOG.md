@@ -16,6 +16,18 @@ and [upgrading to 0.7.1](https://docs.olivia-db.com/latest/upgrade-0.7.1/).
 
 ### Fixed
 
+- A write answered 2xx with a body that cannot be read is an `OutcomeUnknownError`, not a
+  `SyntaxError`.
+- Native protocol: a request that waits for a free stream (`max_streams`) keeps its `timeoutMs` and
+  `signal`; it waited until a stream was free or the connection ended.
+- A write under an idempotency key that was sent and then aborted by the caller's `signal` is now an
+  `OutcomeUnknownError`; it threw the signal's reason, as if nothing had been sent.
+- A write the server committed is no longer reported as failed when a value it returned cannot be
+  read (an enum value this build does not know, a converter that throws): `runTxn`, `save`, `update`,
+  `insert` and `delete` resolve, every receipt is filled, `receipt.value` throws the decode error and
+  says that the change is committed and must not be repeated, and the object is stale. A repeat under
+  your own `key` answers `AlreadyCommitted` as usual. Before, a caller who tried again made the change
+  twice.
 - Every read of a reference to a node whose key holds `:` (`urn:isbn:1`, a time) failed with
   "key text has the raw character ':'", and so did the replay of a keyed `runTxn` that wrote such
   a key. Key text now keeps `:` as the server writes it; `%3A`, which earlier clients wrote, is

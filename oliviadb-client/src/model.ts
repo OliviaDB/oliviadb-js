@@ -20,12 +20,13 @@
  * await db.save(customer);
  * ```
  */
-import { type Outcome, outcomeOf } from "./outcome.ts";
+import { committedUnreadable, type Outcome, outcomeOf } from "./outcome.ts";
 import { brandErrors } from "./brand.ts";
 import { Instant, PlainDate, DecodeError, InvalidCursorError, emptyKey, TXN_RETRIES, TxnClosedError } from "./dsl.ts";
 export { InvalidCursorError, TxnClosedError } from "./dsl.ts";
 import { NOT_A_CURSOR, readCursor, writeCursor, type ListingIdentity } from "./cursor.ts";
 import {
+  answerOf,
   ConditionFailedError,
   GoneError,
   NotFoundError,
@@ -830,18 +831,26 @@ export class Receipt<T extends object = object> {
   #outcome: Outcome = "";
   #replayed = false;
   #value: T | undefined;
+  #unreadable: { readonly error: unknown } | undefined; // the write is committed; `value` throws this
 
   /** @internal */
   constructor(address: Address<T>) {
     this.address = address;
   }
   /** @internal */
-  fill(version: Version | undefined, outcome: Outcome, replayed: boolean, value?: T): void {
+  fill(
+    version: Version | undefined,
+    outcome: Outcome,
+    replayed: boolean,
+    value?: T,
+    unreadable?: { readonly error: unknown },
+  ): void {
     this.#done = true;
     this.#version = version;
     this.#outcome = outcome;
     this.#replayed = replayed;
     this.#value = value;
+    this.#unreadable = unreadable;
   }
   #filled(): void {
     if (!this.#done) throw new NotLoaded("the transaction of this write has not committed");
@@ -861,9 +870,11 @@ export class Receipt<T extends object = object> {
     this.#filled();
     return this.#replayed;
   }
-  /** The node as the write left it, when the server returned it whole. */
+  /** The node as the write left it, when the server returned it whole. A node that was returned and cannot
+   *  be read throws here, not from the commit: the write is done. */
   get value(): T | undefined {
     this.#filled();
+    if (this.#unreadable) throw committedUnreadable(this.#unreadable.error, this.#version);
     return this.#value;
   }
 }
@@ -1559,7 +1570,7 @@ export class EntityDb {
     resend?: boolean,
   ): Promise<Json> {
     const answer = await this.#client.requestText(method, path, body, headers, resend);
-    return answer ? (parseJson(answer) as Json) : {};
+    return answerOf(method, path, answer, parseJson) as Json;
   }
 
   // -- building --
@@ -2142,13 +2153,26 @@ export class EntityDb {
         if (old) old.stale = true;
       }
       let value: object | undefined;
-      if (w.wire.op !== "delete" && w.wire.op !== "check")
-        value = this.#refresh(w, result.values as Json | undefined, version);
+      let unreadable: { error: unknown } | undefined;
+      if (w.wire.op !== "delete" && w.wire.op !== "check") {
+        // The write is committed: nothing thrown here may look like its failure.
+        try {
+          value = this.#refresh(w, result.values as Json | undefined, version);
+        } catch (error) {
+          unreadable = { error };
+          const state = w.obj && STATES.get(w.obj);
+          if (state) {
+            state.stale = true;
+            state.txn = undefined;
+          }
+        }
+      }
       w.receipt.fill(
         version ? Version.parse(version) : undefined,
         outcomeOf(op),
         Boolean(answer.replayed ?? false),
         value,
+        unreadable,
       );
     }
   }
@@ -2236,13 +2260,17 @@ export class EntityDb {
       if (op === "unchanged" || op === "check" || op === "read") continue;
       const address = this.parse(String(result.path));
       const values = result.values as Json | undefined;
-      let info = address.info;
-      if (info.cases.size && values && info.disc! in values) info = this.concrete(info, values, address);
-      const value = this.#whole(info, values)
-        ? this.build(address.info, address, { fields: values! }, shown, undefined)
-        : undefined;
+      let value: object | undefined;
+      let unreadable: { error: unknown } | undefined;
+      try {
+        let info = address.info;
+        if (info.cases.size && values && info.disc! in values) info = this.concrete(info, values, address);
+        if (this.#whole(info, values)) value = this.build(address.info, address, { fields: values! }, shown, undefined);
+      } catch (error) {
+        unreadable = { error }; // committed: the receipt's `value` says so
+      }
       const r = new Receipt(address);
-      r.fill(version, outcomeOf(op), true, value);
+      r.fill(version, outcomeOf(op), true, value, unreadable);
       receipts.push(r);
     }
     return { version, receipts };

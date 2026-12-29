@@ -1873,11 +1873,46 @@ export class NativeClient {
     if (this.streams.delete(s)) this.slotWaiters.shift()?.();
   }
 
+  /** Waits until a stream ends, no later than `deadline` (`limit` ms after the request began; 0: no
+   *  limit) and no longer than the request's `signal`: nothing is sent yet. */
+  private streamEnd(limit: number, deadline: number, o?: RequestOptions): Promise<void> {
+    return new Promise<void>((res, rej) => {
+      let timer: NodeJS.Timeout | undefined;
+      const done = () => {
+        clearTimeout(timer);
+        o?.signal?.removeEventListener("abort", aborted);
+      };
+      const wake = () => {
+        done();
+        res();
+      };
+      const giveUp = (why: unknown) => {
+        done();
+        const at = this.slotWaiters.indexOf(wake);
+        if (at >= 0) this.slotWaiters.splice(at, 1);
+        // eslint-disable-next-line @typescript-eslint/prefer-promise-reject-errors -- the signal's own reason
+        rej(why);
+      };
+      const aborted = () => giveUp(o!.signal!.reason);
+      if (limit > 0)
+        timer = setTimeout(
+          () => {
+            const detail = `${this.where}no free stream within ${limit} ms: ${this.maxStreams} requests are in flight on this connection (max_streams of READY)`;
+            giveUp(new UnavailableError(503, { type: "unavailable", detail, retryable: true }));
+          },
+          Math.max(0, deadline - Date.now()),
+        );
+      o?.signal?.addEventListener("abort", aborted, { once: true });
+      this.slotWaiters.push(wake);
+    });
+  }
+
   private async send(
     route: number,
     path: string,
     params: Record<string, string>,
     body: Uint8Array,
+    o?: RequestOptions,
   ): Promise<[number, Queue<Received>]> {
     const b: number[] = [route];
     putLp(b, enc.encode(path));
@@ -1901,9 +1936,11 @@ export class NativeClient {
     }
     // At most `max_streams` requests in flight: wait for a slot (the wait ends with the
     // connection) rather than have the server answer 429.
-    while (this.closedWhy === undefined && this.streams.size >= this.maxStreams) {
-      await new Promise<void>((res) => this.slotWaiters.push(res));
-    }
+    o?.signal?.throwIfAborted();
+    const limit = o?.timeoutMs ?? this.timeoutMs;
+    const deadline = Date.now() + limit;
+    while (this.closedWhy === undefined && this.streams.size >= this.maxStreams)
+      await this.streamEnd(limit, deadline, o);
     const s = this.nextStream;
     this.nextStream += 2;
     const q = new Queue<Received>();
@@ -1988,7 +2025,7 @@ export class NativeClient {
     body: Uint8Array,
     o?: RequestOptions,
   ): Promise<Rows> {
-    const [s, q] = await this.send(route, path, params, body);
+    const [s, q] = await this.send(route, path, params, body, o);
     try {
       const rows = new Rows();
       for (;;) {
@@ -2055,7 +2092,8 @@ export class NativeClient {
     body?: Json,
     o?: RequestOptions,
   ): Promise<[number, Json]> {
-    const [s, q] = await this.send(route, path, params, enc.encode(body === undefined ? "" : JSON.stringify(body)));
+    const sent = enc.encode(body === undefined ? "" : JSON.stringify(body));
+    const [s, q] = await this.send(route, path, params, sent, o);
     try {
       const r = await this.await(q, s, mutatingRoute(route, params), o);
       if ("closed" in r) throw lost(r, mutatingRoute(route, params));

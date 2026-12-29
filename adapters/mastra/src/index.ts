@@ -57,12 +57,25 @@ const METHODS = [
   "releaseQueuedRows",
 ];
 
+/** Raised when concurrent updates to Mastra memory rows exhaust all compare-and-set retry attempts. */
 export class OliviaDbConflictError extends Error {}
 
+/**
+ * Mastra `MemoryStorage` implementation persisting threads, messages, resources, and signals in OliviaDB agent state.
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbClient } from "@olivia-db/client";
+ * import { OliviaDBMemoryStorage } from "@olivia-db/mastra";
+ * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+ * const storage = new OliviaDBMemoryStorage(client);
+ * console.log(storage.supportsRunFencing());
+ * ```
+ */
 export class OliviaDBMemoryStorage extends InMemoryMemory {
   private readonly client: OliviaDbClient;
   private readonly root: string[];
-  private readonly seen = new Map<string, { json: string; version: number }>();
+  private readonly seen = new Map<string, { json: string; revision: number | undefined }>();
   private queue: Promise<unknown> = Promise.resolve();
   /** Set while an operation runs: Mastra's methods call each other (patchThread calls
    * updateThread), and a nested call runs inside the outer one's load and write. */
@@ -108,6 +121,7 @@ export class OliviaDBMemoryStorage extends InMemoryMemory {
     }
   }
 
+  /** Return `false`: this adapter does not implement Mastra run fencing. */
   override supportsRunFencing(): boolean {
     return false;
   }
@@ -151,7 +165,7 @@ export class OliviaDBMemoryStorage extends InMemoryMemory {
           if (typeof d === "string") v[f] = new Date(d);
         }
         this.set(t, it.key, v);
-        this.seen.set(`${t}\u0000${it.key}`, { json: JSON.stringify(it.value), version: it.version });
+        this.seen.set(`${t}\u0000${it.key}`, { json: JSON.stringify(it.value), revision: it.revision });
       }
     }
   }
@@ -170,7 +184,7 @@ export class OliviaDBMemoryStorage extends InMemoryMemory {
             namespace: [...this.root, t],
             key: k,
             value: JSON.parse(json),
-            expected_version: prev?.version ?? 0,
+            expected_revision: prev?.revision ?? 0,
             index: false,
           });
         } catch (e) {

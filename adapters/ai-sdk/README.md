@@ -10,10 +10,18 @@ chat persistence of UI messages (`saveChat`, `loadChat`, `deleteChat`). Tested w
 ## Install
 
 ```sh
-npm install @olivia-db/ai-sdk @olivia-db/client ai
+npm install @olivia-db/ai-sdk @olivia-db/client ai @ai-sdk/openai
 ```
 
+`@ai-sdk/openai` is the model of the example below; any AI SDK model serves.
+
 ## Example
+
+A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data
+ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certificate in
+`oliviadb-ca.pem` (`docker cp <container>:/data/tls/server.pem oliviadb-ca.pem`). Run with
+`NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem`, `OPENAI_API_KEY` and `OPENAI_MODEL` (for example
+`gpt-4o-mini`) set:
 
 ```ts
 import { OliviaDbClient } from "@olivia-db/client";

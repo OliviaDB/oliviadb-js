@@ -30,6 +30,8 @@ export interface Addon {
   connect(address: string, options: string): number;
   isRemote(system: number): number;
   outcome(system: number): Coded;
+  /** C ABI 24: absent from older libraries. */
+  programOutcome?(system: number, programId: number): Coded;
   define(system: number, source: string): Coded;
   loadLibrary(system: number, directory: string): Coded;
   mapDatabase(system: number, dbd: string, path: string): Coded;

@@ -33,7 +33,9 @@ const text = (
   ...more,
 });
 
+/** n8n programmatic workflow node exposing OliviaDB agent memory and agent state operations. */
 export class OliviaDb implements INodeType {
+  /** n8n node metadata, inputs, outputs, credentials, and parameter definitions. */
   description: INodeTypeDescription = {
     displayName: "OliviaDB",
     name: "oliviaDb",
@@ -129,6 +131,7 @@ export class OliviaDb implements INodeType {
     ],
   };
 
+  /** Execute the configured OliviaDB memory or state operation for each incoming n8n item. */
   async execute(this: IExecuteFunctions): Promise<INodeExecutionData[][]> {
     const items = this.getInputData();
     const out: INodeExecutionData[] = [];

@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,12 +29,26 @@ import { OliviaDbClient } from "@olivia-db/client";
 import { NativeClient, ReconnectingNativeClient } from "@olivia-db/client/native";
 import { Db, Path, enc } from "@olivia-db/client/dsl";
 import { schema } from "@olivia-db/client/schema";
-export const names = [OliviaDbClient, NativeClient, ReconnectingNativeClient, Db, Path, enc, schema];
+import { EntityDb } from "@olivia-db/client/model";
+import { RUNTIME_ABI, VERSION } from "@olivia-db/client/v2";
+export const names = [
+  OliviaDbClient,
+  NativeClient,
+  ReconnectingNativeClient,
+  Db,
+  Path,
+  enc,
+  schema,
+  EntityDb,
+  VERSION,
+  RUNTIME_ABI,
+];
 // A reconnecting client is a NativeConn: the documented production setup compiles without a cast.
 export const make = (conn: ReconnectingNativeClient): Db => new Db(conn);
 `;
 
 test("a CommonJS project can require every subpath", () => {
+  const pkgVersion = (JSON.parse(readFileSync(join(pkg, "package.json"), "utf8")) as { version: string }).version;
   const dir = project();
   try {
     writeFileSync(
@@ -44,9 +58,12 @@ const n = require("@olivia-db/client/native");
 const d = require("@olivia-db/client/dsl");
 const s = require("@olivia-db/client/schema");
 const t = require("@olivia-db/client/testing");
-const ok = [c.OliviaDbClient, n.NativeClient, n.ReconnectingNativeClient, d.Db, d.Path, d.enc, s.schema, t]
+const m = require("@olivia-db/client/model");
+const v2 = require("@olivia-db/client/v2");
+const ok = [c.OliviaDbClient, n.NativeClient, n.ReconnectingNativeClient, d.Db, d.Path, d.enc, s.schema, t, m.EntityDb]
   .every((x) => typeof x === "function" || typeof x === "object");
 if (!ok || d.enc("a b") !== "a%20b" || d.Path.root("Customer").level("*").text !== "Customer/*") process.exit(3);
+if (v2.VERSION !== ${JSON.stringify(pkgVersion)} || v2.RUNTIME_ABI !== 2) process.exit(4);
 console.log("ok");
 `,
     );
@@ -70,6 +87,8 @@ for (const [name, options] of [
         JSON.stringify({
           compilerOptions: {
             ...options,
+            // TypeScript 6 wants node10, which such a consumer still uses, to be asked for by name.
+            ...(options.moduleResolution === "node10" ? { ignoreDeprecations: "6.0" } : {}),
             target: "ES2022",
             strict: true,
             noEmit: true,

@@ -158,6 +158,11 @@ function tool(run: (ctx: RunContext) => Promise<string>): (ctx: RunContext) => P
 
 const TAGS = { type: "array", items: { type: "string" }, description: "Category tags" };
 
+/**
+ * Register OliviaDB archival memory tools (`archival_memory_insert`, `archival_memory_search`,
+ * `archival_memory_delete`) on a Letta Code runtime. Returns a disposer function, or `undefined`
+ * if the runtime does not expose tool registration.
+ */
 export default function activate(letta: Letta): (() => void) | undefined {
   if (!letta.capabilities.tools) return undefined;
   const disposers = [

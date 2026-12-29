@@ -126,6 +126,13 @@ test(
     });
     assert.equal(await sys.isRemote(), true);
     await scenario(sys);
+    if (found!.abiVersion() >= 24) {
+      // A commit point that changed data, asked about by its program, also once ended.
+      const p = await sys.schedule("LOADPSB", Runtime.ASCII_BE);
+      await p.call(1, "ISRT", Buffer.from("C00009OUTCOME   XXXX"), [new Ssa("CUST").build()]);
+      await p.terminate();
+      assert.equal(await p.outcome(), true);
+    }
     await assert.rejects(sys.define(DBD.replace("BYTES=20", "BYTES=24")), /BANKDB/);
     await assert.rejects(sys.mapDatabase("BANKDB", "/tmp/x"), /client mode/);
     await sys.close();

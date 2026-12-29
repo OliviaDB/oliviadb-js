@@ -1,6 +1,6 @@
 {
   "name": "@olivia-db/client",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Client for OliviaDB's network API: agent memory and layer-1 reads, and the native protocol (Node.js)",
   "license": "Apache-2.0",
   "homepage": "https://olivia-db.com/",
@@ -80,6 +80,16 @@
         "types": "./dist/cjs/v2.d.ts",
         "default": "./dist/cjs/v2.js"
       }
+    },
+    "./model": {
+      "import": {
+        "types": "./dist/model.d.ts",
+        "default": "./dist/model.js"
+      },
+      "require": {
+        "types": "./dist/cjs/model.d.ts",
+        "default": "./dist/cjs/model.js"
+      }
     }
   },
   "files": [
@@ -98,13 +108,13 @@
     "node": ">=22.18"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json && tsc -p tsconfig.build.cjs.json && node -e \"import('node:fs').then((f) => f.writeFileSync('dist/cjs/package.json', '{\\\"type\\\": \\\"commonjs\\\"}\\n'))\"",
+    "build": "node -e \"import('node:fs').then((f) => { const v = JSON.parse(f.readFileSync('package.json', 'utf8')).version; f.writeFileSync('src/version.ts', '// SPDX-' + 'License-Identifier: Apache-2.0\\n// Generated from package.json by npm run build (do not edit by hand).\\n/** The package version of @olivia-db/client, written from package.json at build time. */\\nexport const VERSION = ' + JSON.stringify(v) + ';\\n'); })\" && tsc -p tsconfig.build.json && tsc -p tsconfig.build.cjs.json && node -e \"import('node:fs').then((f) => f.writeFileSync('dist/cjs/package.json', '{\\\"type\\\": \\\"commonjs\\\"}\\n'))\"",
     "prepack": "npm run build",
     "typecheck": "tsc -p .",
     "test": "node --test --test-concurrency=1 test/*.test.ts"
   },
   "devDependencies": {
-    "fast-check": "4.11.0"
+    "fast-check": "5.0.1"
   },
   "bin": {
     "oliviadb-schema": "dist/schema-cli.js"
@@ -128,6 +138,9 @@
       ],
       "v2": [
         "dist/cjs/v2.d.ts"
+      ],
+      "model": [
+        "dist/cjs/model.d.ts"
       ]
     }
   }

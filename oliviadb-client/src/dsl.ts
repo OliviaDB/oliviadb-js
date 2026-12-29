@@ -33,6 +33,8 @@
 
 import { brandErrors } from "./brand.ts";
 import { sendBatch } from "./batching.ts";
+import { type Outcome as NodeOutcome, outcomeOf } from "./outcome.ts";
+import { nodeKeyOf, type KeyClass } from "./nodekey.ts";
 import {
   OliviaDbClient,
   OliviaDbError,
@@ -47,6 +49,7 @@ import {
   type Outcome,
   OutcomeUnknownError,
   UnavailableError,
+  AuthenticationError,
   ConnectionClosedError,
   GoneError,
   PositionExpired,
@@ -56,6 +59,7 @@ import {
 
 /** An answer the generated code cannot read as its model (a field missing or of another type). */
 export class DecodeError extends OliviaDbError {
+  /** Standard error name (`"DecodeError"`). */
   override readonly name: string = "DecodeError";
   constructor(message: string) {
     super(0, { type: "decode", detail: message });
@@ -63,9 +67,26 @@ export class DecodeError extends OliviaDbError {
   }
 }
 
+/** A page cursor that is not one, or is of another listing: an invalid request (status 400). It is
+ *  a `DecodeError`, so a handler of that keeps working. */
+export class InvalidCursorError extends DecodeError {
+  /** Standard error name (`"InvalidCursorError"`). */
+  override readonly name: string = "InvalidCursorError";
+  /** 400: the request that carried the cursor is at fault. */
+  override readonly status: number = 400;
+  /** `"invalid-request"`. */
+  override readonly type: string = "invalid-request";
+}
+
+/** The refusal of a key part with no text, before anything is sent. */
+export function emptyKey(of: string): InvalidRequestError {
+  return new InvalidRequestError(400, { type: "invalid-request", detail: `${of}: a key part is not empty` });
+}
+
 /** A node written with a layout that conflicts with the generated code's: another type under the
  *  same field number, or a layout the connection cannot describe. */
 export class SchemaMismatchError extends OliviaDbError {
+  /** Standard error name (`"SchemaMismatchError"`). */
   override readonly name: string = "SchemaMismatchError";
   constructor(message: string) {
     super(0, { type: "schema-mismatch", detail: message });
@@ -77,6 +98,7 @@ export class SchemaMismatchError extends OliviaDbError {
  *  operation the transaction cannot hold): nothing was sent, sending it again unchanged fails
  *  the same way. */
 export class RequestRefusedError extends OliviaDbError {
+  /** Standard error name (`"RequestRefusedError"`). */
   override readonly name: string = "RequestRefusedError";
   constructor(message: string) {
     super(0, { type: "request-refused", detail: message });
@@ -86,9 +108,20 @@ export class RequestRefusedError extends OliviaDbError {
 
 // ---- values ----
 
-/** An exact decimal (`decimal(p,s)`): `unscaled × 10^-scale`. */
+/**
+ * An exact decimal (`decimal(p,s)`): `unscaled × 10^-scale`.
+ *
+ * @example
+ * ```ts
+ * import { Decimal } from "@olivia-db/client/dsl";
+ * const total = Decimal.parse("12.50").add(Decimal.parse("0.25"));
+ * console.log(total.toString());
+ * ```
+ */
 export class Decimal {
+  /** Unscaled integer digits. */
   readonly unscaled: bigint;
+  /** Number of fractional decimal digits (0 to 63). */
   readonly scale: number;
   constructor(unscaled: bigint, scale: number) {
     if (typeof unscaled !== "bigint") throw new TypeError("Decimal: the unscaled value must be a bigint");
@@ -110,9 +143,11 @@ export class Decimal {
   private at(scale: number): bigint {
     return this.unscaled * 10n ** BigInt(scale - this.scale);
   }
+  /** Return the negated decimal value. */
   neg(): Decimal {
     return new Decimal(-this.unscaled, this.scale);
   }
+  /** Add `o` to this decimal, preserving the larger scale. */
   add(o: Decimal): Decimal {
     const s = Math.max(this.scale, o.scale);
     return new Decimal(this.at(s) + o.at(s), s);
@@ -122,6 +157,7 @@ export class Decimal {
     const s = Math.max(this.scale, o.scale);
     return this.at(s) === o.at(s);
   }
+  /** Format as exact decimal text keeping this instance's scale. */
   toString(): string {
     const neg = this.unscaled < 0n;
     let d = (neg ? -this.unscaled : this.unscaled).toString();
@@ -131,6 +167,7 @@ export class Decimal {
     }
     return neg ? `-${d}` : d;
   }
+  /** Serialize as exact decimal text for `JSON.stringify`. */
   toJSON(): string {
     return this.toString();
   }
@@ -168,10 +205,20 @@ function daysInMonth(y: number, m: number): number {
 
 const MAKE = Symbol("PlainDate");
 
-/** A calendar date (`date`): days since 1970-01-01. Made with `PlainDate.of`, `parse` or
- *  `fromEpochDays`; the constructor is private (it took raw days, so `new PlainDate(2026)` was
- *  1975-07-20; OliviaDB/oliviadb#341). */
+/**
+ * A calendar date (`date`): days since 1970-01-01. Made with `PlainDate.of`, `parse` or
+ * `fromEpochDays`; the constructor is private (it took raw days, so `new PlainDate(2026)` was
+ * 1975-07-20; OliviaDB/oliviadb#341).
+ *
+ * @example
+ * ```ts
+ * import { PlainDate } from "@olivia-db/client/dsl";
+ * const d = PlainDate.of(2026, 12, 26);
+ * console.log(d.toString());
+ * ```
+ */
 export class PlainDate {
+  /** Whole days since `1970-01-01`. */
   readonly days: number;
   private constructor(days: number, make: symbol) {
     if (make !== MAKE)
@@ -205,20 +252,33 @@ export class PlainDate {
       throw new DecodeError(`date ${JSON.stringify(s)}: ${(e as Error).message}`);
     }
   }
+  /** Return `true` when `o` represents the same calendar date. */
   equals(o: PlainDate): boolean {
     return this.days === o.days;
   }
+  /** Format as `YYYY-MM-DD`. */
   toString(): string {
     const [y, m, d] = civilFromDays(this.days);
     return `${pad(y, 4)}-${pad(m, 2)}-${pad(d, 2)}`;
   }
+  /** Serialize as `YYYY-MM-DD` for `JSON.stringify`. */
   toJSON(): string {
     return this.toString();
   }
 }
 
-/** An instant in UTC (`timestamp`): microseconds since 1970-01-01T00:00:00Z. */
+/**
+ * An instant in UTC (`timestamp`): microseconds since 1970-01-01T00:00:00Z.
+ *
+ * @example
+ * ```ts
+ * import { Instant } from "@olivia-db/client/dsl";
+ * const ts = Instant.parse("2026-12-26T10:00:00Z");
+ * console.log(ts.toString());
+ * ```
+ */
 export class Instant {
+  /** Microseconds since `1970-01-01T00:00:00Z`. */
   readonly micros: bigint;
   constructor(micros: bigint) {
     if (typeof micros !== "bigint") throw new TypeError("Instant: the microseconds must be a bigint");
@@ -249,9 +309,11 @@ export class Instant {
     const secs = day * 86400n + BigInt(+m[2] * 3600 + +m[3] * 60 + +m[4] - offset);
     return new Instant(secs * 1_000_000n + BigInt((m[5] ?? "").slice(0, 6).padEnd(6, "0")));
   }
+  /** Return `true` when `o` represents the exact same UTC microsecond instant. */
   equals(o: Instant): boolean {
     return this.micros === o.micros;
   }
+  /** Format as canonical UTC RFC 3339 timestamp with 6 fractional digits (`YYYY-MM-DDTHH:MM:SS.ffffffZ`). */
   toString(): string {
     let s = this.micros / 1_000_000n;
     let us = this.micros % 1_000_000n;
@@ -269,6 +331,7 @@ export class Instant {
     const t = `${pad(Math.floor(r / 3600), 2)}:${pad(Math.floor(r / 60) % 60, 2)}:${pad(r % 60, 2)}`;
     return `${PlainDate.fromEpochDays(Number(days)).toString()}T${t}.${us.toString().padStart(6, "0")}Z`;
   }
+  /** Serialize as canonical UTC RFC 3339 text for `JSON.stringify`. */
   toJSON(): string {
     return this.toString();
   }
@@ -280,7 +343,9 @@ export class Instant {
 // fits a field typed `Ref<Merchant, MerchantKey>`; `key()` of such a reference throws.
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export class Ref<T, K = any> {
+  /** Encoded slash-separated key levels of the referenced target (`""` when empty). */
   readonly text: string;
+  /** Phantom type brand carrying the referenced target model type `T`. */
   declare readonly target?: T;
   private readonly keyOf?: (r: never) => K;
   constructor(text: string, keyOf?: (r: Ref<T, K>) => K) {
@@ -327,6 +392,7 @@ export class Ref<T, K = any> {
   equals(other: Ref<T, unknown>): boolean {
     return this.text === other.text;
   }
+  /** Serialize this reference to its wire key text string. */
   toJSON(): string {
     return this.text;
   }
@@ -382,7 +448,9 @@ declare const FIELD_MODEL: unique symbol;
  */
 export class OrdField<M, T> {
   declare readonly [FIELD_MODEL]: M;
+  /** Schema field name sent in aggregate requests. */
   readonly name: string;
+  /** Value converter used to decode aggregate results for this field. */
   readonly conv: Conv<T>;
   constructor(name: string, conv: Conv<T>) {
     this.name = name;
@@ -407,7 +475,9 @@ export const day = (f: { readonly name: string }): string => `day(${f.name})`;
 
 /** An integer or decimal field: `min`, `max` and an exact `sum` (`S`: `bigint` or `Decimal`). */
 export class SumField<M, T, S> extends OrdField<M, T> {
+  /** Numeric kind of this summable field (`"int"` or `"dec"`). */
   readonly kind: "int" | "dec";
+  /** Phantom type brand carrying the exact sum result type `S`. */
   declare readonly sumType: S;
   constructor(name: string, conv: Conv<T>, kind: "int" | "dec") {
     super(name, conv);
@@ -582,6 +652,7 @@ export interface Layouts {
 
 /** Decoding needs the fields of a writer layout not fetched yet. */
 export class NeedLayout extends Error {
+  /** Layout fingerprint (`sha256:...`) whose field definitions must be fetched before decoding. */
   readonly id: string;
   constructor(id: string) {
     super(`the fields of layout ${id} are needed`);
@@ -894,6 +965,7 @@ export function enc(s: string): string {
 /** A path of the network API, built level by level; key parts are percent-encoded and joined
  *  by `,`, a twin's ordinal follows `~` (`spec/path-keys.md`). */
 export class Path {
+  /** Percent-encoded canonical path string. */
   readonly text: string;
   private constructor(text: string) {
     this.text = text;
@@ -902,6 +974,7 @@ export class Path {
   static fromText(text: string): Path {
     return new Path(text);
   }
+  /** Start a path at the given top-level aggregate name. */
   static root(aggregate: string): Path {
     return new Path(enc(aggregate));
   }
@@ -919,7 +992,10 @@ export class Path {
   }
   /** A node's level: its key parts (each a value of the key part's type). */
   key(...parts: unknown[]): Path {
-    return this.level(parts.map((p) => enc(keyText(p))).join(","));
+    const texts = parts.map((p) => keyText(p));
+    // `Product/` is the listing of all products: the request is not sent.
+    if (texts.includes("")) throw emptyKey(this.text);
+    return this.level(texts.map((t) => enc(t)).join(","));
   }
   /** A twin by its ordinal, on the level just given (or alone for a type without a key). */
   ordinal(ord: string): Path {
@@ -933,6 +1009,7 @@ export class Path {
   level(encoded: string): Path {
     return new Path(`${this.text}/${encoded}`);
   }
+  /** Return the percent-encoded canonical path string. */
   toString(): string {
     return this.text;
   }
@@ -950,7 +1027,12 @@ export function refuseLiteralStar(ws: ReadonlyArray<{ path: Path }>): void {
 }
 
 /** How a path names a twin: by its ordinal (stable) or as the n-th with that key now. */
-export type Twin = { ord: string } | { at: number };
+export type Twin =
+  | { ord: string }
+  | {
+      /** @deprecated since 0.7.1: it names another node after a concurrent insert or delete; use `ord`. */
+      at: number;
+    };
 
 /** The stable identity of a twin (its ordinal), from a node read or from the answer of the insert
  *  that made it; generated code offers it as `Note.twinId(x)`. */
@@ -974,16 +1056,21 @@ export function twinSuffix(t: Twin): string {
 /** Where an insert puts a new twin among the twins with its key. */
 export type Position = "last" | "first" | { before: string | { ord: string } } | { after: string | { ord: string } };
 
-/** Grants. Generated path classes carry the brand of each operation the profile they were
- *  generated for grants (every one without `--profile`): an operation it does not grant does
- *  not type-check. */
+/** Capability brand symbol for `get` on generated path types. */
 export const GET: unique symbol = Symbol("oliviadb.get");
+/** Capability brand symbol for `tree` reads on generated path types. */
 export const TREE: unique symbol = Symbol("oliviadb.tree");
+/** Capability brand symbol for `list` on generated collection path types. */
 export const LIST: unique symbol = Symbol("oliviadb.list");
+/** Capability brand symbol for `insert` on generated collection path types. */
 export const INSERT: unique symbol = Symbol("oliviadb.insert");
+/** Capability brand symbol for `put` on generated collection path types. */
 export const PUT: unique symbol = Symbol("oliviadb.put");
+/** Capability brand symbol for `update` on generated path types. */
 export const UPDATE: unique symbol = Symbol("oliviadb.update");
+/** Capability brand symbol for `delete` on generated path types. */
 export const DELETE: unique symbol = Symbol("oliviadb.delete");
+/** Capability brand symbol for `watch` on generated path types. */
 export const WATCH: unique symbol = Symbol("oliviadb.watch");
 
 /** Refuses a path that does not name `type`: its levels alternate the type names of `type.type`
@@ -1013,13 +1100,16 @@ export function stablePath(p: { path: Path }): Path {
 
 /** A path to one node of a type. The path must name that type (`RequestRefusedError` otherwise). */
 export class NodePath<M> {
+  /** Underlying canonical node path. */
   readonly path: Path;
+  /** Generated model type descriptor for nodes at this path. */
   readonly type: ModelType<M>;
   constructor(path: Path, type: ModelType<M>) {
     checkPathType(path, type, true);
     this.path = path;
     this.type = type;
   }
+  /** Return the canonical path string of this node. */
   toString(): string {
     return this.path.text;
   }
@@ -1027,8 +1117,11 @@ export class NodePath<M> {
 
 /** The nodes of one type under one parent (or an aggregate's roots); `N` is what an insert takes. */
 export class CollPath<M, N> {
+  /** Underlying canonical collection path. */
   readonly path: Path;
+  /** Generated model type descriptor for nodes in this collection. */
   readonly type: ModelType<M>;
+  /** Phantom type brand carrying the insert input type `N`. */
   declare readonly newNode?: N;
   /** The profile's limit for a listing (`list ... limit N`): what a listing without `limit` asks
    *  for, and the most `limit` may ask for. Undefined: the server's default. */
@@ -1040,27 +1133,33 @@ export class CollPath<M, N> {
     this.path = path;
     this.type = type;
   }
+  /** Return the canonical path string of this collection. */
   toString(): string {
     return this.path.text;
   }
 }
 
+/** A node path whose access profile grants `get`. */
 export interface CanGet<M> extends NodePath<M> {
   readonly [GET]: true;
 }
+/** A node path whose access profile grants subtree reads (`tree: true`). */
 export interface CanTree<M> extends CanGet<M> {
   readonly [TREE]: true;
 }
-/** `P`: the patch type of the node's type under the profile. */
+/** A node path whose access profile grants `update`; `P` is the patch type under the profile. */
 export interface CanUpdate<M, P> extends NodePath<M> {
   readonly [UPDATE]: P;
 }
+/** A node path whose access profile grants `delete`. */
 export interface CanDelete<M> extends NodePath<M> {
   readonly [DELETE]: true;
 }
+/** A collection path whose access profile grants `list`. */
 export interface CanList<M> extends CollPath<M, unknown> {
   readonly [LIST]: true;
 }
+/** Capability brand symbol for filtered listings (`where` conditions). */
 const FILTER: unique symbol = Symbol("oliviadb.filter");
 export { FILTER };
 /** A listing the profile grants and shows at least one stored field of: `W` is the type of the
@@ -1068,6 +1167,7 @@ export { FILTER };
 export interface CanFilter<M, W> extends CanList<M> {
   readonly [FILTER]: W;
 }
+/** A collection path whose access profile grants `insert` of `N`. */
 export interface CanInsert<M, N> extends CollPath<M, N> {
   readonly [INSERT]: true;
 }
@@ -1109,6 +1209,10 @@ export interface Change<C> {
   path: string;
   type: string;
   op: Op;
+  /** What happened to the node, in the words of a write's result: `replace` is `"updated"`. */
+  readonly outcome: NodeOutcome;
+  /** The changed node's typed key, `key` a generated key class of API 2 (`sdk-dsl.md` 3.10). */
+  nodeKey<K>(key: KeyClass<K>): K;
   version: bigint;
   before?: C;
   after?: C;
@@ -1149,6 +1253,8 @@ interface ChangeSource {
   /** The next record; undefined at the end of the stream. */
   next(): Promise<Json | undefined>;
   close(): Promise<void>;
+  /** After the stream ended with 401: whether it can be opened again with another token. */
+  refused?(): Promise<boolean>;
 }
 
 /** Failures in a row, without a record, after which a change stream gives up. */
@@ -1200,8 +1306,23 @@ function named(e: unknown, position: string | null): unknown {
   });
 }
 
-/** A change stream (spec sdk-dsl.md 8), opened by `Db.watchStream`, `watchStarted`, `changes` or
- *  the version 2 handle's `changes`: an async iterator of changes that resumes by itself. */
+/**
+ * A change stream (spec sdk-dsl.md 8), opened by `Db.watchStream`, `watchStarted`, `changes` or
+ * the version 2 handle's `changes`: an async iterator of changes that resumes by itself.
+ *
+ * @example
+ * ```ts
+ * import type { WatchStream } from "@olivia-db/client/dsl";
+ *
+ * async function follow<C>(stream: WatchStream<C>): Promise<void> {
+ *   for await (const change of stream) {
+ *     console.log(change.outcome, change.path, stream.position);
+ *     break;
+ *   }
+ *   await stream.return();
+ * }
+ * ```
+ */
 export class WatchStream<C> implements AsyncGenerator<Change<C>, undefined> {
   /** The position the stream starts after; null until it is open, and when the server did not say. */
   start: string | null = null;
@@ -1233,6 +1354,7 @@ export class WatchStream<C> implements AsyncGenerator<Change<C>, undefined> {
     if (from !== "now" && from !== "start") this.position = from;
   }
 
+  /** `true` once the server has confirmed the stream's starting position. */
   get startConfirmed(): boolean {
     return this.start !== null;
   }
@@ -1271,6 +1393,7 @@ export class WatchStream<C> implements AsyncGenerator<Change<C>, undefined> {
     return this;
   }
 
+  /** Read the next change record from the stream, reconnecting automatically on transient errors. */
   next(): Promise<IteratorResult<Change<C>, undefined>> {
     const r = this.#turn.then(() => this.#next());
     this.#turn = r.catch(() => {});
@@ -1305,9 +1428,11 @@ export class WatchStream<C> implements AsyncGenerator<Change<C>, undefined> {
   /** Returns when the stream is to be opened again from `position` (`stream-paused`, `busy`,
    *  `shutting-down` and a lost connection), else ends it with the error. */
   async #cutOff(e: unknown): Promise<void> {
+    // A token that ran out under an open stream: once more with another one. `#source` is set only
+    // when an opening succeeded, so a refused opening is raised.
+    const renewed = e instanceof AuthenticationError && ((await this.#source?.refused?.()) ?? false);
     if (
-      !(e instanceof UnavailableError) ||
-      !(e.retryable || e instanceof ConnectionClosedError) ||
+      !(renewed || (e instanceof UnavailableError && (e.retryable || e instanceof ConnectionClosedError))) ||
       this.position === null ||
       this.#failures >= RESUME_ATTEMPTS
     ) {
@@ -1344,11 +1469,13 @@ export class WatchStream<C> implements AsyncGenerator<Change<C>, undefined> {
     await source?.close();
   }
 
+  /** Close the stream and terminate async iteration normally. */
   async return(): Promise<IteratorResult<Change<C>, undefined>> {
     await this.close();
     return { done: true, value: undefined };
   }
 
+  /** Close the stream and rethrow `e` to abort async iteration. */
   async throw(e: unknown): Promise<IteratorResult<Change<C>, undefined>> {
     await this.close();
     throw e;
@@ -1359,7 +1486,10 @@ export class WatchStream<C> implements AsyncGenerator<Change<C>, undefined> {
   }
 }
 
-/** @deprecated The name of 0.6 for what `watchStarted` returns. */
+/**
+ * Alias for {@link WatchStream}.
+ * @deprecated The name of 0.6 for what `watchStarted` returns.
+ */
 export type WatchStarted<C> = WatchStream<C>;
 
 /** A batch of the change stream and the position after it. */
@@ -1391,6 +1521,8 @@ export function changeOf<C>(v: Json, types: WatchTypes, layouts?: Layouts): Chan
     path: textOf(v.path),
     type: textOf(v.type),
     op,
+    outcome: outcomeOf(op),
+    nodeKey: <K>(k: KeyClass<K>): K => nodeKeyOf(k, textOf(v.path)),
     version: versionOf(v),
     erased,
   };
@@ -1419,6 +1551,8 @@ export interface NativeConn {
     from: string,
     o?: { signal?: AbortSignal; highWaterMark?: number; buffer?: number },
   ): AsyncGenerator<{ toJson(): Json }>;
+  /** After the server ended a stream of `changesStarted` with 401: whether it can be opened again. */
+  streamRefused?(stream: object): Promise<boolean>;
   /** As `changes`, opened now: resolves when the server has fixed the stream's start. */
   changesStarted?(
     paths: string[],
@@ -1434,6 +1568,8 @@ export interface NativeConn {
   layoutFields?(id: string): LayoutFields | undefined;
   layoutGet?(id: string): Promise<[number, Json]>;
   txn(body: Json, o?: RequestOptions): Promise<[number, Json]>;
+  /** The server's capabilities (`txnResult` asks after a refusal). */
+  features(o?: RequestOptions): Promise<readonly string[]>;
   batchGet(body: Json, o?: RequestOptions): Promise<[number, Json]>;
   vectorSearch(index: string, body: Json, o?: RequestOptions): Promise<[number, Json]>;
   /** A `count=true` read of a listing or (`lookup`) an index: the JSON answer. */
@@ -1511,6 +1647,7 @@ export function v2Transport(c: OliviaDbClient | NativeConn | HttpTransport, o?: 
     lookupPage: (index, params) => conn.lookupPage(index, params),
     txn: (body) => conn.txn(body),
     outcome: (txnId) => conn.outcome(txnId),
+    features: () => conn.features(),
     find: (type, by, key, params) => conn.find(type, by, key, params),
     batchGet: (body) => conn.batchGet(body),
     lookup: (index, key) => conn.lookup(index, key),
@@ -1519,7 +1656,13 @@ export function v2Transport(c: OliviaDbClient | NativeConn | HttpTransport, o?: 
   };
 }
 
+/**
+ * Internal transport contract shared by {@link Db2} over HTTP, native, and embedded clients.
+ * @internal
+ */
 export interface V2Transport {
+  /** The server's capabilities (`txnResult` asks after a refusal). */
+  features?(): Promise<unknown>;
   outcome?(txnId: string): Promise<Outcome>;
   read(path: string, asOf?: string): Promise<Json>;
   tree(path: string, params: Record<string, string>): Promise<Json>;
@@ -1553,6 +1696,12 @@ class Conn {
     this.o = o;
     if (isTransport(c)) this.http = c;
     else this.native = c;
+  }
+
+  /** The server's capabilities: `GET /v1/capabilities`, or the list of the handshake. */
+  async features(): Promise<unknown> {
+    if (this.http) return (await this.http.request("GET", "/v1/capabilities", undefined, this.o)).features;
+    return this.native!.features(this.o);
   }
 
   /** A node, tree or listing as the network API's JSON (rows given in that form). */
@@ -1615,13 +1764,37 @@ class Conn {
   /** A request under an idempotency key, sent again while its outcome is unknown. */
   private async resending(once: () => Promise<Json>): Promise<Json> {
     let unknown: OutcomeUnknownError | undefined;
+    let lastRefusal: OliviaDbError | undefined;
+    const giveUp = (): never => {
+      if (lastRefusal !== undefined && unknown !== undefined) {
+        const detail = `${String(unknown.problem.detail)}; then ${String(lastRefusal.problem.detail)}`;
+        throw new OutcomeUnknownError(
+          504,
+          { ...unknown.problem, type: "outcome-unknown", detail, retryable: false },
+          { cause: unknown },
+        );
+      }
+      throw unknown!;
+    };
     for (let sent = 0; ; sent++) {
       try {
         return await once();
       } catch (e) {
-        if (e instanceof OutcomeUnknownError) unknown = e;
-        else if (unknown === undefined || !(e instanceof UnavailableError)) throw e;
-        if (sent === KEYED_RESENDS || this.o?.signal?.aborted) throw unknown;
+        if (e instanceof OutcomeUnknownError) {
+          unknown = e;
+          lastRefusal = undefined;
+        } else if (unknown !== undefined && e instanceof AuthenticationError) {
+          lastRefusal = e;
+          giveUp();
+        } else if (
+          unknown !== undefined &&
+          (e instanceof UnavailableError || (e instanceof OliviaDbError && e.retryable))
+        ) {
+          lastRefusal = e;
+        } else {
+          throw e;
+        }
+        if (sent === KEYED_RESENDS || this.o?.signal?.aborted) giveUp();
       }
       await new Promise((done) => setTimeout(done, 100 << sent));
     }
@@ -1687,11 +1860,13 @@ class Conn {
     let records: AsyncIterator<{ toJson(): Json }>;
     let close: () => Promise<unknown>;
     let start: string | null = null;
+    let refused: (() => Promise<boolean>) | undefined;
     if (n.changesStarted) {
       const st = await n.changesStarted(paths, from, native);
       records = st[Symbol.asyncIterator]();
       close = () => st.return();
       start = st.start;
+      if (n.streamRefused) refused = () => n.streamRefused!(st);
     } else {
       if (o.started)
         throw new Error("this native connection cannot say where a change stream starts (no changesStarted)");
@@ -1701,6 +1876,7 @@ class Conn {
     }
     return {
       start,
+      refused,
       next: async () => {
         const r = await records.next();
         return r.done ? undefined : r.value.toJson();
@@ -1870,6 +2046,7 @@ export interface InsertedMany {
  *  does not know is still a string. */
 export type WriteOp = "insert" | "update" | "delete" | "move" | "copy" | "unchanged" | "check" | "read" | (string & {});
 
+/** Result returned by a committed write or transaction. */
 export interface Written {
   version: bigint;
   /** The written node's path, when the answer names it (an insert: a twin's path carries the
@@ -1911,6 +2088,7 @@ function written(v: Json): Written {
   return w;
 }
 
+/** Options for {@link Db.get} and {@link Db.getVersioned}. */
 export interface GetOptions {
   /** With the node's subtree (each listing the profile grants). */
   tree?: boolean;
@@ -1920,6 +2098,7 @@ export interface GetOptions {
   asOf?: Version | Date;
 }
 
+/** Options for {@link Db.list}, {@link Db.listAll}, and {@link Db.count}. */
 export interface ListOptions<W = never> {
   /** Keep the nodes that hold these field values (a value or a `Cmp` per field; only on a listing
    *  that is a `CanFilter`, typed by its generated conditions): `limit` is then the most
@@ -1946,6 +2125,7 @@ export interface ListOptions<W = never> {
   snapshot?: Snapshot;
 }
 
+/** Snapshot pinning policy for multi-page listings (`"required"` fails without `as_of allowed`; `"any"` allows drift). */
 export type Snapshot = "required" | "any";
 
 /** The iteration of `listAll` and `pages`: `oneState` says, at any point and after the end, whether
@@ -2151,6 +2331,7 @@ export function declaredCondition<C extends DeclaredCondition>(
 /** The value of a field of another node, read in the same transaction (spec `native-protocol.md` 4.11,
  *  capability `txn.condition-of`), for a comparison of `where` or `after`. */
 export class FieldOf {
+  /** Wire JSON reference object `{ field, of }` sent in transaction conditions. */
   readonly wire: Json;
   constructor(node: { readonly path: Path }, field: string) {
     this.wire = { field, of: node.path.text };
@@ -2237,9 +2418,13 @@ function getParams(o: GetOptions): Record<string, string> {
 
 /** A lookup through a `unique` index: the node found (with its path), or undefined. */
 export class Unique<R> {
+  /** Discriminant identifying a unique index lookup (`"unique"`). */
   readonly kind = "unique";
+  /** Name of the unique index to query. */
   readonly index: string;
+  /** Encoded lookup key string. */
   readonly key: string;
+  /** Generated root model descriptor used to decode the matching record's root. */
   readonly root: ModelType<R>;
   constructor(index: string, parts: unknown[], root: ModelType<R>) {
     this.index = index;
@@ -2250,9 +2435,13 @@ export class Unique<R> {
 
 /** A lookup through an index that is not unique: every node found. */
 export class Many<R> {
+  /** Discriminant identifying a non-unique index lookup (`"many"`). */
   readonly kind = "many";
+  /** Name of the secondary index to query. */
   readonly index: string;
+  /** Encoded lookup key string. */
   readonly key: string;
+  /** Generated root model descriptor used to decode each matching record's root. */
   readonly root: ModelType<R>;
   constructor(index: string, parts: unknown[], root: ModelType<R>) {
     this.index = index;
@@ -2307,9 +2496,11 @@ export interface LookupHit<R> {
 
 /** An aggregate that may be searched; `H` the union of its hits (`{ type, node }`). */
 export class Searchable<H> {
+  /** Name of the searchable aggregate. */
   readonly aggregate: string;
   /** Hit types by type name: the name the hit carries and the model. */
   readonly hits: Readonly<Record<string, readonly [string, ModelType<unknown>]>>;
+  /** Phantom type brand carrying the union type `H` of search hits. */
   declare readonly hit?: H;
   constructor(aggregate: string, hits: Record<string, readonly [string, ModelType<unknown>]>) {
     this.aggregate = aggregate;
@@ -2354,10 +2545,25 @@ function untyped(v: Json): Node {
 /** How often `txn` runs its function again after a 412. */
 export const TXN_RETRIES = 3;
 
-/** A typed database over HTTP (OliviaDbClient) or the native protocol (NativeClient). Create one
- *  per process over a shared client and use it from every request handler: requests in flight at
- *  once each get their own answer. The argument of a `txn` callback collects one transaction and
- *  is sent when the callback returns: use it only inside the callback. */
+/**
+ * A typed database over HTTP (`OliviaDbClient`) or the native protocol (`NativeClient`). Create one
+ * per process over a shared client and use it from every request handler: requests in flight at
+ * once each get their own answer. The argument of a `txn` callback collects one transaction and
+ * is sent when the callback returns: use it only inside the callback.
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbClient } from "@olivia-db/client";
+ * import { Db } from "@olivia-db/client/dsl";
+ * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+ * const db = new Db(client);
+ * const scoped = db.with({ timeoutMs: 2000 });
+ * console.log(scoped);
+ * ```
+ * @deprecated since 0.7.1: API 1 is deprecated (keeps working through 0.7); use your classes as the
+ *   model (`EntityDb` in `@olivia-db/client/model`) or `oliviadb codegen --api 2` (`Db2` in
+ *   `@olivia-db/client/v2`).
+ */
 export class Db {
   private readonly conn: Conn;
   private readonly client: OliviaDbClient | NativeConn | HttpTransport;
@@ -2947,6 +3153,7 @@ export class Db {
     return written(await this.conn.txn(oneOp({ op: "put", path: path.text, ...body }, o.idempotencyKey, o.txnId)));
   }
 
+  /** Update fields of the node at `p` with `patch` (`PATCH`), returning the server's commit result. */
   async update<M, P extends PatchOf<object, object>>(
     p: CanUpdate<M, P>,
     patch: NoInfer<P>,
@@ -3123,7 +3330,11 @@ export class Db {
    *  data you read. Needs a server of 0.7 or later: an older one is
    *  `NotSupportedError`. */
   async txnResult(idempotencyKey: string): Promise<Written | null> {
-    const v = await storedResult((body) => this.conn.txn(body), idempotencyKey);
+    const v = await storedResult(
+      (body) => this.conn.txn(body),
+      () => this.conn.features(),
+      idempotencyKey,
+    );
     return v === null ? null : written(v);
   }
 
@@ -3206,19 +3417,34 @@ function oneOp(op: Json, key: string | undefined, txnId?: string): Json {
   return { ...body, idempotency_key: key };
 }
 
-/** The answer of a `lookup` request (both typed handles): `null` when the key has committed nothing. */
-export async function storedResult(send: (body: Json) => Promise<Json>, key: string): Promise<Json | null> {
+/** The capability of a server that answers `txnResult` (spec `native-protocol.md` 5). */
+const LOOKUP_CAPABILITY = "txn.idempotency-lookup";
+
+/** The answer of a `lookup` request (both typed handles): `null` when the key has committed nothing.
+ *  `features` asks for the server's capabilities, after a 422 only. */
+export async function storedResult(
+  send: (body: Json) => Promise<Json>,
+  features: (() => Promise<unknown>) | undefined,
+  key: string,
+): Promise<Json | null> {
   checkKey(key);
   try {
     return await send({ idempotency_key: key, lookup: true });
   } catch (e) {
     if (e instanceof NotFoundError) return null;
-    // A server before 0.7 does not know `lookup`: it reads a transaction without operations.
-    if (e instanceof InvalidRequestError && e.status === 422 && String(e.problem.detail).startsWith("ops:"))
-      throw new NotSupportedError(e.status, {
-        ...e.problem,
-        detail: "txnResult needs a server of 0.7 or later (capability txn.idempotency-lookup)",
+    // A server before 0.7 refuses `lookup` in its own words, so the answer is not read: it also lacks
+    // the capability (spec `sdk-dsl.md` 3). When the capabilities cannot be read, the refusal stands.
+    if (e instanceof InvalidRequestError && e.status === 422 && features) {
+      const names = await features().catch((failed: unknown) => {
+        if (failed instanceof OliviaDbError) return undefined;
+        throw failed;
       });
+      if (Array.isArray(names) && !names.includes(LOOKUP_CAPABILITY))
+        throw new NotSupportedError(e.status, {
+          ...e.problem,
+          detail: `txnResult needs a server of 0.7 or later (capability ${LOOKUP_CAPABILITY})`,
+        });
+    }
     throw e;
   }
 }
@@ -3244,6 +3470,7 @@ export type Cmp<T> = [NonNullable<T>] extends [Ref<unknown> | boolean]
 /** `C` with at least one of its members present: an empty comparison is a 422 on the server
  *  (OliviaDB/oliviadb#361), so it does not compile. */
 type AtLeastOne<C> = { [K in keyof C]-?: Required<Pick<C, K>> & Partial<Omit<C, K>> }[keyof C];
+/** Capability brand symbol for transaction `check` preconditions on generated path types. */
 const CHECK: unique symbol = Symbol("oliviadb.check");
 export { CHECK };
 
@@ -3258,7 +3485,9 @@ export interface CanCheck<M, W> extends NodePath<M> {
 export class Bound {
   /** @internal */
   readonly name: string;
+  /** Zero-based index of the `updateAs` operation in the transaction. */
   readonly op: number;
+  /** Wire field name whose updated value was bound. */
   readonly field: string;
   constructor(name: string, op: number, field: string) {
     this.name = name;
@@ -3277,6 +3506,7 @@ export class Bound {
  * it from an answer that has no values (no `returning`) throws.
  */
 export class Returning<M> {
+  /** Zero-based index of the operation in the transaction whose returned fields this handle decodes. */
   readonly op: number;
   private readonly type: ModelType<M>;
   private readonly path: string;
@@ -3307,6 +3537,7 @@ export class Returning<M> {
   }
 }
 
+/** Raised when a {@link Txn} method is called after `Db.txn` has already sealed and sent the transaction. */
 export class TxnClosedError extends Error {
   constructor(message = "this transaction was already sent: an operation added now would never reach the server") {
     super(message);
@@ -3318,6 +3549,7 @@ export class TxnClosedError extends Error {
  *  it, the transaction is sealed: any later operation throws {@link TxnClosedError}. */
 export class Txn {
   private readonly db: Db;
+  /** Queued wire operations accumulated for this transaction. */
   readonly ops: Json[] = [];
   private sealed = false;
   private pending = 0;
@@ -3384,6 +3616,7 @@ export class Txn {
       this.pending--;
     }
   }
+  /** Queue an insert of `n` into collection `c` in this transaction. */
   insert<M, N>(c: CanInsert<M, N>, n: NoInfer<N>, o: { position?: Position } = {}): void {
     const [path, body] = insertOp(c, n, o.position);
     this.push({ op: "insert", path: path.text, ...body });
@@ -3434,8 +3667,6 @@ export class Txn {
     this.names.add(name);
     return new Bound(name, this.ops.length - 1, wire);
   }
-  /** An insert whose key (one integer or decimal key part) is a value bound by `updateAs`
-   *  earlier in this transaction; the new node's own key part is replaced by it. */
   /** An update when the node exists, an insert when it does not (`Written.op` of the transaction's
    *  answer: `ops[i]`). */
   put<M, N>(c: CanPut<M, N>, n: NoInfer<N>): void {
@@ -3443,6 +3674,8 @@ export class Txn {
     this.push({ op: "put", path: path.text, ...body });
   }
 
+  /** An insert whose key (one integer or decimal key part) is a value bound by `updateAs`
+   *  earlier in this transaction; the new node's own key part is replaced by it. */
   insertBound<M, N>(c: CanInsert<M, N>, b: Bound, n: NoInfer<N>): void {
     if (!this.names.has(b.name)) throw new RequestRefusedError(`$${b.name} is not bound in this transaction`);
     const [, body] = insertOp(c, n, undefined);
@@ -3539,4 +3772,4 @@ function structuredCloneModel<M>(m: M): M {
   return copy(m) as M;
 }
 
-brandErrors({ DecodeError, SchemaMismatchError, RequestRefusedError, NeedLayout, TxnClosedError });
+brandErrors({ DecodeError, InvalidCursorError, SchemaMismatchError, RequestRefusedError, NeedLayout, TxnClosedError });

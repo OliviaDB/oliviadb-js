@@ -21,6 +21,8 @@
  * connection or a retryable 503 moves the client to the primary (failover). Do not pool clients.
  */
 
+import { TokenSource, type TokenFunction } from "./token.ts";
+export type { TokenFunction };
 import { brandErrors } from "./brand.ts";
 import { newTxnId, opPaths, TXN_ID_CAPABILITY, TXN_ID_HEADER } from "./txnid.ts";
 export { newTxnId, txnRoute } from "./txnid.ts";
@@ -32,6 +34,7 @@ import { trimEndChar } from "./text.ts";
 import { isRead } from "./routes.ts";
 import { warnClearText } from "./warn.ts";
 
+/** A JSON object map used for wire payloads and problem documents. */
 export type Json = Record<string, unknown>;
 
 /**
@@ -73,6 +76,7 @@ export function u64(v: U64): bigint {
   return typeof v === "bigint" ? v : BigInt(v);
 }
 
+/** A structured fact asserted with an episode in {@link RememberArgs}. */
 export interface Fact {
   entity: string;
   attr: string;
@@ -80,6 +84,7 @@ export interface Fact {
   valid_from?: number;
 }
 
+/** Arguments for {@link OliviaDbClient.remember}. */
 export interface RememberArgs {
   thread: string;
   text: string;
@@ -92,6 +97,7 @@ export interface RememberArgs {
   visibility?: "private" | "tenant";
 }
 
+/** Arguments for {@link OliviaDbClient.recall}. */
 export interface RecallArgs {
   query: string;
   budget?: number;
@@ -107,12 +113,14 @@ export interface RecallArgs {
   already?: string[];
 }
 
+/** One recalled episode, fact, or digest entry inside {@link RecallResult.items}. */
 export interface RecallItem {
   ref: string;
   kind: string;
   tokens: number;
 }
 
+/** Response returned by {@link OliviaDbClient.recall}. */
 export interface RecallResult {
   text: string;
   pack: string;
@@ -121,6 +129,7 @@ export interface RecallResult {
   items: RecallItem[];
 }
 
+/** One document stored in agent state (`/v1/state/*`). */
 export interface StateItem {
   namespace: string[];
   key: string;
@@ -128,7 +137,7 @@ export interface StateItem {
   /** The document's counter (`version` before 0.6.0, still given beside it). Absent in the answers of a
    * server older than 0.6.0, which have `version` only. */
   revision?: number;
-  /** Deprecated name of `revision`. */
+  /** @deprecated since 0.6.0: use `revision`. */
   version: number;
   created_ms: number;
   updated_ms: number;
@@ -177,18 +186,22 @@ async function* follow<T>(
   }
 }
 
+/** One server-sent event delivered by {@link OliviaDbClient.events}. */
 export interface WatchEvent {
   id: string;
   data: Json;
 }
 
+/** Configuration options for {@link OliviaDbClient}. */
 export interface ClientOptions {
   /** The server, or every node of a high-availability pair: a refused connection or a
    *  retryable 503 moves the client to the node the answer names (`oliviadb-primary`), else
    *  to the next one. */
   baseUrl: string | string[];
-  /** OAuth access token for this server. */
-  token?: string;
+  /** OAuth access token for this server, or the function that gives it: asked again shortly before
+   *  the token's `exp` and after a 401, once for all requests; a refused request is sent once more
+   *  with the new token. */
+  token?: string | TokenFunction;
   /** API key (development, Mem0-style clients). */
   apiKey?: string;
   retries?: number;
@@ -222,12 +235,19 @@ export interface ClientOptions {
 /** The default of `retryForMs`: longer than a failover takes (5.7 s measured). */
 export const RETRY_FOR_MS = 15_000;
 
+/** Base error for RFC 9457 problem responses and client transport failures. */
 export class OliviaDbError extends Error {
+  /** Standard error name for this error class. */
   override readonly name: string = "OliviaDbError";
+  /** HTTP status code, or `0` for client-side transport and protocol errors. */
   readonly status: number;
+  /** RFC 9457 problem type URI or short error kind. */
   readonly type: string;
+  /** Human-readable explanation of the failure. */
   readonly detail: string;
+  /** Whether sending the same request again is safe according to the server or transport. */
   readonly retryable: boolean;
+  /** Full parsed RFC 9457 problem object returned by the server or synthesized by the client. */
   readonly problem: Json;
   constructor(status: number, problem: Json, options?: { cause?: unknown }) {
     const text = (v: unknown) => (typeof v === "string" ? v : "");
@@ -249,9 +269,9 @@ export class OliviaDbError extends Error {
       (typeof problem.type === "string" && problem.type.endsWith("/outcome-unknown")) ||
       status === 504
     ) {
-      // A 504 the server marks retryable (REMEMBER's, idempotent) is not an unknown outcome.
-      if (problem.retryable !== true) return new OutcomeUnknownError(status, problem, options);
-      return new UnavailableError(status, problem, options);
+      // Even when the server marks 504 retryable (REMEMBER with step_id), the write may have
+      // committed: it stays OutcomeUnknownError with retryable=true (#1230).
+      return new OutcomeUnknownError(status, problem, options);
     }
     const kind = typeof problem.type === "string" ? problem.type.slice(problem.type.lastIndexOf("/") + 1) : "";
     const reason = problem.reason;
@@ -360,12 +380,32 @@ export class OliviaDbError extends Error {
   }
 }
 
-/** 404: no such node, index entry or route. */
+/**
+ * 404: no such node, index entry or route.
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbClient, NotFoundError, ConflictError, OutcomeUnknownError } from "@olivia-db/client";
+ *
+ * async function readOrHandle(client: OliviaDbClient): Promise<void> {
+ *   try {
+ *     await client.stateGet(["demo"], "missing");
+ *   } catch (err) {
+ *     if (err instanceof NotFoundError) console.log("missing", err.status);
+ *     else if (err instanceof ConflictError) console.log("conflicts", err.conflicts.length);
+ *     else if (err instanceof OutcomeUnknownError) console.log("check txn", err.txnId);
+ *     else throw err;
+ *   }
+ * }
+ * ```
+ */
 export class NotFoundError extends OliviaDbError {
+  /** Standard error name (`"NotFoundError"`). */
   override readonly name: string = "NotFoundError";
 }
 /** 409: the node exists already, a unique index holds the key, a reference blocks the delete. */
 export class ConflictError extends OliviaDbError {
+  /** Standard error name (`"ConflictError"`). */
   override readonly name: string = "ConflictError";
   /** Every `exists` and `unique-index` conflict of the refused transaction, in the order of its
    *  operations, at most 32; empty when the server does not send them (capability
@@ -402,26 +442,32 @@ export interface Conflict {
 }
 /** 409 `exists`: the node to insert is already there (`existing`). */
 export class DuplicateKeyError extends ConflictError {
+  /** Standard error name (`"DuplicateKeyError"`). */
   override readonly name: string = "DuplicateKeyError";
 }
 /** 409 `unique-index`: another node holds the key of a unique index (`index`, `existing`). */
 export class UniqueViolationError extends ConflictError {
+  /** Standard error name (`"UniqueViolationError"`). */
   override readonly name: string = "UniqueViolationError";
 }
 /** 409 `referenced`: a `restrict` rule keeps the node (`target`, `field`). */
 export class ReferencedError extends ConflictError {
+  /** Standard error name (`"ReferencedError"`). */
   override readonly name: string = "ReferencedError";
 }
 /** 409 `idempotency-conflict`: the idempotency key was used for another request. */
 export class IdempotencyConflictError extends ConflictError {
+  /** Standard error name (`"IdempotencyConflictError"`). */
   override readonly name: string = "IdempotencyConflictError";
 }
 /** 412: the node changed since the version the write named (`expected_version`). */
 export class PreconditionFailedError extends OliviaDbError {
+  /** Standard error name (`"PreconditionFailedError"`). */
   override readonly name: string = "PreconditionFailedError";
 }
 /** 412 `condition-failed`: a `where` or `after` condition did not hold (`conditionName`, `phase`, `path`). */
 export class ConditionFailedError extends PreconditionFailedError {
+  /** Standard error name (`"ConditionFailedError"`). */
   override readonly name: string = "ConditionFailedError";
   /** The condition of the request that did not hold, set by the version 2 handle. */
   failedCondition?: { readonly name?: string; readonly cond: unknown };
@@ -444,19 +490,23 @@ function canonical(v: unknown): string {
 }
 /** 412 `changed`: the node changed since the version the request guarded (`path`). */
 export class StaleRecordError extends PreconditionFailedError {
+  /** Standard error name (`"StaleRecordError"`). */
   override readonly name: string = "StaleRecordError";
 }
 /** 412 `not-yet-visible`: a version or time this transaction cannot read yet. */
 export class NotYetVisibleError extends PreconditionFailedError {
+  /** Standard error name (`"NotYetVisibleError"`). */
   override readonly name: string = "NotYetVisibleError";
 }
 /** 410: the version asked for is older than the versions kept. */
 export class GoneError extends OliviaDbError {
+  /** Standard error name (`"GoneError"`). */
   override readonly name: string = "GoneError";
 }
 /** 410 `position-expired`: the changes after a stream's position are no longer kept (spec
  *  sdk-dsl.md 8). Read the data again and open a new stream; it is never retried. */
 export class PositionExpired extends GoneError {
+  /** Standard error name (`"PositionExpired"`). */
   override readonly name: string = "PositionExpired";
   /** The position that was refused. */
   get position(): string | undefined {
@@ -471,22 +521,27 @@ export class PositionExpired extends GoneError {
 }
 /** 413: the request is over a limit of the server (`limit`): split it. */
 export class TooLargeError extends OliviaDbError {
+  /** Standard error name (`"TooLargeError"`). */
   override readonly name: string = "TooLargeError";
 }
-/** 403: no grant covers the request. */
 /** 401: the credential does not authenticate. Sending it again fails again. */
 export class AuthenticationError extends OliviaDbError {
+  /** Standard error name (`"AuthenticationError"`). */
   override readonly name: string = "AuthenticationError";
 }
+/** 403: no grant covers the request. */
 export class ForbiddenError extends OliviaDbError {
+  /** Standard error name (`"ForbiddenError"`). */
   override readonly name: string = "ForbiddenError";
 }
 /** 400 or 422: the request is not valid. */
 export class InvalidRequestError extends OliviaDbError {
+  /** Standard error name (`"InvalidRequestError"`). */
   override readonly name: string = "InvalidRequestError";
 }
 /** The server is older than the call needs; nothing was written. */
 export class NotSupportedError extends InvalidRequestError {
+  /** Standard error name (`"NotSupportedError"`). */
   override readonly name: string = "NotSupportedError";
 }
 
@@ -504,21 +559,25 @@ function notServing(status: number, p: Json): boolean {
 
 /** 429 or 503, or a request that never left (no connection): not done, sending it again is safe. */
 export class UnavailableError extends OliviaDbError {
+  /** Standard error name (`"UnavailableError"`). */
   override readonly name: string = "UnavailableError";
 }
 /** This client or connection is closed: no later request on it can succeed, so `retryable` is
  *  false. The request was not done. Connect again, or use `ReconnectingNativeClient`, which does
  *  that itself. */
 export class ConnectionClosedError extends UnavailableError {
+  /** Standard error name (`"ConnectionClosedError"`). */
   override readonly name: string = "ConnectionClosedError";
 }
 /** 429: too many requests; not applied. */
 export class RateLimitedError extends UnavailableError {
+  /** Standard error name (`"RateLimitedError"`). */
   override readonly name: string = "RateLimitedError";
 }
 /** 504, or a write that was sent and whose answer did not come (timeout, connection lost): it may
  *  or may not have been applied. Read before sending it again. */
 export class OutcomeUnknownError extends OliviaDbError {
+  /** Standard error name (`"OutcomeUnknownError"`). */
   override readonly name: string = "OutcomeUnknownError";
   /** The write's transaction handle (capability `txn.id`): `outcome(txnId)` says what became of it. */
   get txnId(): string | undefined {
@@ -914,8 +973,9 @@ export interface ReconnectEvent {
   error?: OliviaDbError;
 }
 
-/** One hook, or several, each heard in order. */
+/** One hook, or several, notified on each retry before waiting. */
 export type RetryHook = ((e: RetryEvent) => void) | readonly ((e: RetryEvent) => void)[];
+/** One hook, or several, notified on each native reconnect attempt. */
 export type ReconnectHook = ((e: ReconnectEvent) => void) | readonly ((e: ReconnectEvent) => void)[];
 
 /** @internal Tell one hook or several; what they throw is dropped. */
@@ -1068,11 +1128,31 @@ export function newTraceparent(sampled = false): string {
   return `00-${hex(16)}-${hex(8)}-${sampled ? "01" : "00"}`;
 }
 
+/**
+ * HTTP/HTTPS client for OliviaDB's network API (agent memory, agent state, and layer-1 reads/writes).
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbClient } from "@olivia-db/client";
+ * const client = new OliviaDbClient({
+ *   baseUrl: "https://localhost:8443",
+ *   apiKey: "dev-key",
+ *   timeoutMs: 10_000,
+ *   retries: 2,
+ * });
+ * await client.statePut({ namespace: ["demo"], key: "k1", value: { n: 1 } });
+ * const item = await client.stateGet(["demo"], "k1");
+ * console.log(item?.value);
+ * client.close();
+ * ```
+ */
 export class OliviaDbClient {
   private readonly bases: string[];
   private cur = 0;
-  /** The credential; a private field, so that printing or serializing the client never shows it. */
-  readonly #auth: string;
+  /** The credential; private fields, so that printing or serializing the client never shows it.
+   *  `#auth` is the header of a fixed one, `#tokens` the source of one that changes. */
+  readonly #auth: string | undefined;
+  readonly #tokens: TokenSource | undefined;
   private readonly retries: number;
   private readonly retryForMs: number;
   private readonly traceparent?: TraceparentSource;
@@ -1098,7 +1178,8 @@ export class OliviaDbClient {
       const u = URL.canParse(b) ? new URL(b) : undefined;
       if (u?.protocol === "http:") warnClearText(u.hostname);
     }
-    this.#auth = o.token !== undefined ? `Bearer ${o.token}` : `Token ${o.apiKey}`;
+    if (typeof o.token === "function") this.#tokens = new TokenSource(o.token);
+    else this.#auth = o.token !== undefined ? `Bearer ${o.token}` : `Token ${o.apiKey}`;
     this.retries = o.retries ?? 3;
     this.retryForMs = o.retryForMs ?? RETRY_FOR_MS;
     this.traceparent = o.traceparent;
@@ -1146,8 +1227,22 @@ export class OliviaDbClient {
     this.close();
   }
 
-  private headers(extra?: Record<string, string>, tp?: string): Record<string, string> {
-    const h: Record<string, string> = { authorization: this.#auth, accept: "application/json", ...extra };
+  /** The `Authorization` header of the next request. */
+  private async auth(): Promise<string> {
+    return this.#auth ?? `Bearer ${await this.#tokens!.get()}`;
+  }
+
+  /** After a 401 to a request that carried `refused`: the header with another token, if the function
+   *  gives one now. */
+  private async renewed(refused: string): Promise<string | undefined> {
+    if (!this.#tokens) return undefined;
+    this.#tokens.rejected(refused.slice("Bearer ".length));
+    const now = await this.auth();
+    return now === refused ? undefined : now;
+  }
+
+  private headers(auth: string, extra?: Record<string, string>, tp?: string): Record<string, string> {
+    const h: Record<string, string> = { authorization: auth, accept: "application/json", ...extra };
     if (tp) h.traceparent = tp;
     return h;
   }
@@ -1215,9 +1310,21 @@ export class OliviaDbClient {
     const limit = this.timeoutMs > 0 ? Math.min(CAPS_TIMEOUT_MS, this.timeoutMs) : CAPS_TIMEOUT_MS;
     try {
       const signal = AbortSignal.timeout(limit);
-      const init: RequestInit = { method: "GET", headers: this.headers(), signal, redirect: "manual" };
-      const r = await this.f(`${base}/v1/capabilities`, init);
-      const text = await r.text();
+      let auth = await this.auth();
+      const ask = (): Promise<Response> =>
+        this.f(`${base}/v1/capabilities`, { method: "GET", headers: this.headers(auth), signal, redirect: "manual" });
+      let r = await ask();
+      let text = await r.text();
+      if (r.status === 401) {
+        const other = await this.renewed(auth);
+        if (other !== undefined) {
+          auth = other;
+          r = await ask();
+          text = await r.text();
+        }
+        // A 401 says nothing about the node: not remembered.
+        if (r.status === 401 && this.#tokens) return undefined;
+      }
       if (r.status === 200) {
         const features = (JSON.parse(text) as Json).features;
         return Array.isArray(features) && features.includes(TXN_ID_CAPABILITY);
@@ -1301,9 +1408,11 @@ export class OliviaDbClient {
       const signals = [...(timeout ? [timeout] : []), ...(o?.signal ? [o.signal] : [])];
       return signals.length > 1 ? AbortSignal.any(signals) : signals[0];
     };
-    // A write that was sent once and got no answer may have been applied (and is sent again under
-    // its key): whatever then ends the retries is an unknown outcome, not "not done" (#659).
-    let maybeApplied = false;
+    // A write that was sent once and got no answer or 504 outcome-unknown may have been applied
+    // (and is sent again under its key): whatever then ends the retries is an unknown outcome,
+    // not "not done" (#659, #1230).
+    let firstUnknown: string | undefined;
+    let renewed = false; // a 401 was followed by another token once
     const unknown = (why: string, cause: unknown): OliviaDbError =>
       transportError(
         "outcome-unknown",
@@ -1338,7 +1447,14 @@ export class OliviaDbClient {
           );
         }
       }
-      const h = this.headers(sentBody ? { "content-type": "application/json", ...sentExtra } : sentExtra, tp);
+      let auth: string;
+      try {
+        auth = await this.auth();
+      } catch (e) {
+        if (firstUnknown !== undefined) throw unknown(`${firstUnknown}, then no token for the next copy`, e);
+        throw e;
+      }
+      const h = this.headers(auth, sentBody ? { "content-type": "application/json", ...sentExtra } : sentExtra, tp);
       let r: Response;
       let text = "";
       let f = this.f;
@@ -1363,13 +1479,14 @@ export class OliviaDbClient {
         // The caller gave up: no retry, and a read ends with the caller's own reason.
         if (o?.signal?.aborted && !(sent && !resend)) throw o.signal.reason;
         if (sent && !resend) throw unknown(why, err);
-        if (sent && !isRead(method, path)) maybeApplied = true;
+        if (sent && !isRead(method, path)) firstUnknown ??= "the first copy got no answer";
         // A node that is down, or a read that got no answer: the next node (only when there is
         // another).
         failedAt.add(base);
         if (isFinalFailure(err)) finalFailure = { why, err };
         if (finalFailure ? failedAt.size >= n : !mayRetry) {
-          if (maybeApplied) throw unknown(why, err);
+          if (firstUnknown !== undefined)
+            throw unknown(firstUnknown === "the first copy got no answer" ? why : `${firstUnknown}, then ${why}`, err);
           const at = finalFailure ?? { why, err };
           throw transportError("unavailable", `${method} ${pathTemplate(path)}: ${at.why}`, at.err);
         }
@@ -1396,6 +1513,23 @@ export class OliviaDbClient {
       }
       if (r.status >= 300 && r.status < 400) p = redirected(r.status, r.headers.get("location"));
       const e = OliviaDbError.of(r.status, p);
+      // A 401 is answered before any work: the same request goes again with a new token.
+      if (r.status === 401 && !renewed) {
+        let other: string | undefined;
+        try {
+          other = await this.renewed(auth);
+        } catch (failed) {
+          if (firstUnknown !== undefined) throw unknown(`${firstUnknown}, then there was no token`, failed);
+          throw failed;
+        }
+        if (other !== undefined) {
+          renewed = true;
+          this.retrying(method, path, attempt + 1, e, 0);
+          continue;
+        }
+      }
+      if (e instanceof OutcomeUnknownError && !isRead(method, path))
+        firstUnknown ??= `the first copy answered ${r.status} (${String(e.problem.detail)})`;
       const leave = notServing(r.status, p) ? base : undefined;
       if (e.retryable && mayRetry) {
         attempt++;
@@ -1422,8 +1556,12 @@ export class OliviaDbClient {
         continue;
       }
       if (leave !== undefined) await this.drop(f, leave);
-      if (maybeApplied && e instanceof UnavailableError)
-        throw unknown(`the first copy got no answer, then ${String(e.problem.detail)}`, e);
+      if (
+        firstUnknown !== undefined &&
+        !(e instanceof OutcomeUnknownError) &&
+        (e instanceof UnavailableError || e instanceof AuthenticationError || e.retryable)
+      )
+        throw unknown(`${firstUnknown}, then ${String(e.problem.detail)}`, e);
       throw e;
     }
   }
@@ -1464,6 +1602,18 @@ export class OliviaDbClient {
    */
   request<T = Json>(method: string, path: string, body?: object, o?: RequestOptions): Promise<T> {
     return this.json<T>(method, path, body, undefined, undefined, o);
+  }
+
+  /** `request` that gives the answer's text, for a caller that parses it itself (the model keeps
+   *  64-bit numbers); `headers` and `resend` as of a write under an idempotency key. */
+  async requestText(
+    method: string,
+    path: string,
+    body?: object,
+    headers?: Record<string, string>,
+    resend?: boolean,
+  ): Promise<string> {
+    return (await this.send(method, path, body, headers, resend)).text;
   }
 
   /** A write under an idempotency key (header `Idempotency-Key`, spec `schema.md` 6.4). */
@@ -1508,18 +1658,34 @@ export class OliviaDbClient {
     return this.json<T>("POST", path, body, undefined, true, o);
   }
 
+  /**
+   * Write an episode and optional structured facts (`POST /v1/memory/remember`).
+   * Idempotent per `step_id`; throws {@link InvalidRequestError} if `step_id` is missing.
+   *
+   * @example
+   * ```ts
+   * import { OliviaDbClient } from "@olivia-db/client";
+   * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+   * await client.remember({ thread: "chat-1", text: "User prefers dark mode", step_id: "s1" });
+   * const ctx = await client.recall({ query: "theme preference", thread: "chat-1", budget: 200 });
+   * console.log(ctx.text);
+   * ```
+   */
   remember(a: RememberArgs): Promise<Json> {
     // Idempotent per step id: sent again after a lost answer, the server replays the first call's
     // result. Without a step id it would write twice, so it is not.
     const step = typeof a.step_id === "string" && a.step_id !== "";
     return this.json("POST", "/v1/memory/remember", a, step ? { "idempotency-key": a.step_id } : undefined, step);
   }
+  /** Recall ranked memory context for `a.query` within `a.budget` tokens (`POST /v1/memory/recall`). */
   recall(a: RecallArgs): Promise<RecallResult> {
     return this.json("POST", "/v1/memory/recall", a);
   }
+  /** Expand one item reference from a previous {@link recall} pack (`POST /v1/memory/expand`). */
   expand(pack: string, ref: string): Promise<Json> {
     return this.json("POST", "/v1/memory/expand", { pack, ref });
   }
+  /** Record which recalled references were used and the call outcome (`POST /v1/memory/feedback`). */
   feedback(a: {
     pack: string;
     used_refs?: string[];
@@ -1528,6 +1694,10 @@ export class OliviaDbClient {
   }): Promise<Json> {
     return this.json("POST", "/v1/memory/feedback", a);
   }
+  /**
+   * Assert a fact `(entity, attr, value)` in agent memory (`POST /v1/memory/facts`).
+   * Throws {@link PreconditionFailedError} (412) if `expected_version` does not match.
+   */
   assertFact(a: {
     entity: string;
     attr: string;
@@ -1537,12 +1707,15 @@ export class OliviaDbClient {
   }): Promise<Json> {
     return this.json("POST", "/v1/memory/facts", a);
   }
+  /** Retract a previously asserted fact by id (`POST /v1/memory/facts/retract`). */
   retract(fact_id: U64, reason?: string): Promise<Json> {
     return this.json("POST", "/v1/memory/facts/retract", { fact_id, reason });
   }
+  /** Consolidate older episodes into digests (`POST /v1/memory/consolidate`). */
   consolidate(cool_after_days?: number): Promise<Json> {
     return this.json("POST", "/v1/memory/consolidate", { cool_after_days });
   }
+  /** Export every episode and fact stored for `entity` (`POST /v1/admin/subjects/export`, admin scope). */
   exportSubject(entity: string): Promise<Json> {
     return this.json("POST", "/v1/admin/subjects/export", { entity });
   }
@@ -1577,17 +1750,25 @@ export class OliviaDbClient {
     return this.json("POST", "/v1/admin/memory/index/purge", {});
   }
 
+  /** Evaluate a path-language expression (`GET /v1/path`). */
   path(p: string): Promise<Json> {
     return this.json("GET", `/v1/path?p=${encodeURIComponent(p)}`);
   }
+  /** Return the server's data catalog (`GET /v1/data/catalog`) of collections and readable node types. */
   catalog(): Promise<Json> {
     return this.json("GET", "/v1/data/catalog");
   }
+  /** Recall ranked snippets from layer-1 data within `budget` tokens (default `1000`, `POST /v1/data/recall`). */
   dataRecall(query: string, budget = 1000, collection?: string): Promise<Json> {
     return this.json("POST", "/v1/data/recall", { query, budget, collection });
   }
 
   // ---- agent state (namespaced documents) ----
+  /**
+   * Write one agent-state document (`POST /v1/state/put`).
+   * Throws `TypeError` if both `expected_revision` and deprecated `expected_version` are given,
+   * and {@link ConflictError} (409) when the revision guard does not match.
+   */
   async statePut(a: {
     namespace: string[];
     key: string;
@@ -1595,19 +1776,24 @@ export class OliviaDbClient {
     ttl_ms?: number;
     /** Only if the document is at this revision (0: only if absent). */
     expected_revision?: number;
-    /** The deprecated name of `expected_revision`: it is sent as it. Giving both is an error. */
+    /** @deprecated since 0.6.0: use `expected_revision`; giving both is an error. */
     expected_version?: number;
     index?: string[] | false;
     vector?: number[];
     visibility?: "private" | "tenant";
-  }): Promise<{ revision: number; version: number }> {
-    const { expected_version, ...rest } = a;
-    if (expected_version !== undefined && a.expected_revision !== undefined)
+  }): Promise<{
+    revision: number;
+    /** @deprecated since 0.6.0: use `revision`. */
+    version: number;
+  }> {
+    const { expected_version, expected_revision, ...rest } = a;
+    if (expected_version !== undefined && expected_revision !== undefined)
       throw new TypeError("statePut: give expected_revision or its deprecated alias expected_version, not both");
     return this.json(
       "POST",
       "/v1/state/put",
-      expected_version === undefined ? rest : { ...rest, expected_revision: expected_version },
+      // The wire name every server release reads: an old one ignores the newer name.
+      { ...rest, expected_version: expected_revision ?? expected_version },
     );
   }
   /**
@@ -1633,9 +1819,11 @@ export class OliviaDbClient {
   }): Promise<{ value: unknown; version: number; attempts: number; pessimistic: boolean }> {
     return this.json("POST", "/v1/state/update", a);
   }
+  /** Append a document under a fresh increasing key in `a.namespace` (`POST /v1/state/append`). */
   stateAppend(a: { namespace: string[]; value: unknown; ttl_ms?: number }): Promise<{ key: string; version: number }> {
     return this.json("POST", "/v1/state/append", a);
   }
+  /** Read one agent-state document at `(namespace, key)`, returning `null` on 404. */
   async stateGet(namespace: string[], key: string): Promise<StateItem | null> {
     try {
       return await this.json<StateItem>("POST", "/v1/state/get", { namespace, key });
@@ -1673,10 +1861,19 @@ export class OliviaDbClient {
     for (const k of keys) out.push(await this.stateGet(namespace, k));
     return out;
   }
-  async stateDelete(namespace: string[], key?: string, prefix = false): Promise<number> {
-    return (
-      await this.json<{ deleted: number }>("POST", "/v1/state/delete", { namespace, key, prefix: prefix || undefined })
-    ).deleted;
+  /**
+   * Delete one document (`key`), or with `prefix` every document under the namespace path; returns how
+   * many were deleted. `visibility` says which of your two documents of one key to delete; without it
+   * the private one goes first. A server before 0.7.1 refuses it with a 422 and deletes nothing.
+   */
+  async stateDelete(
+    namespace: string[],
+    key?: string,
+    prefix = false,
+    visibility?: "private" | "tenant",
+  ): Promise<number> {
+    const body = { namespace, key, prefix: prefix || undefined, visibility };
+    return (await this.json<{ deleted: number }>("POST", "/v1/state/delete", body)).deleted;
   }
   /**
    * Delete every document of this namespace and of no other (`stateDelete(..., true)` also deletes the
@@ -1696,13 +1893,28 @@ export class OliviaDbClient {
     for (const k of keys) n += await this.stateDelete(namespace, k);
     return n;
   }
-  /** One page of a namespace's documents; `after` is the previous page's `next` (or a key). */
+  /**
+   * One page of a namespace's documents; `after` is the previous page's `next` (or a key).
+   *
+   * @example
+   * ```ts
+   * import { OliviaDbClient } from "@olivia-db/client";
+   *
+   * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+   * const items = await client.stateList(["demo"], { limit: 50, reverse: true });
+   * for await (const item of client.iterStateList(["demo"])) {
+   *   console.log(item.key, item.revision);
+   * }
+   * client.close();
+   * ```
+   */
   async stateList(
     namespace: string[],
     o: { after?: string; limit?: number; reverse?: boolean } = {},
   ): Promise<StateItem[]> {
     return (await this.stateListPage(namespace, o)).items;
   }
+  /** One page of documents in `namespace` together with its `next` cursor (`null` on the last page). */
   async stateListPage(
     namespace: string[],
     o: { after?: string; limit?: number; reverse?: boolean } = {},
@@ -1727,6 +1939,7 @@ export class OliviaDbClient {
       page,
     );
   }
+  /** One page of namespaces matching optional `prefix`, `suffix`, and `max_depth` filters. */
   async stateNamespaces(
     o: {
       prefix?: string[];
@@ -1739,6 +1952,7 @@ export class OliviaDbClient {
   ): Promise<string[][]> {
     return (await this.stateNamespacesPage(o)).items;
   }
+  /** One page of namespaces together with its `next` cursor (`POST /v1/state/namespaces`). */
   async stateNamespacesPage(
     o: {
       prefix?: string[];
@@ -1766,6 +1980,7 @@ export class OliviaDbClient {
       return { items: r.namespaces, next: r.next };
     }, page);
   }
+  /** Search documents under `namespace_prefix` by text, vector, or metadata filter; returns one page of items. */
   async stateSearch(
     namespace_prefix: string[],
     o: {
@@ -1784,6 +1999,7 @@ export class OliviaDbClient {
   ): Promise<StateItem[]> {
     return (await this.stateSearchPage(namespace_prefix, o)).items;
   }
+  /** Search documents under `namespace_prefix` and return items together with the `next` cursor (`POST /v1/state/search`). */
   async stateSearchPage(
     namespace_prefix: string[],
     o: {
@@ -1824,9 +2040,11 @@ export class OliviaDbClient {
     );
   }
 
+  /** Create a watch on memory entities or layer-1 paths (`POST /v1/watches`); returns the watch id. */
   async watch(w: { entities?: string[]; paths?: string[] }): Promise<string> {
     return (await this.json<{ id: string }>("POST", "/v1/watches", w)).id;
   }
+  /** Poll pending events of watch `id` (`GET /v1/watches/{id}`). */
   watchRead(id: string): Promise<Json> {
     return this.json("GET", `/v1/watches/${encodeURIComponent(id)}`);
   }
@@ -1838,7 +2056,25 @@ export class OliviaDbClient {
    *  no such event and nothing at all until the first change: after `startedWaitMs` (default 3000)
    *  the stream is returned with `start` null and `startConfirmed` false, and a write made right
    *  after may fall before the start. `events` yields the records (kind `change`, `id` the
-   *  position); stop with `close()`, the signal, or by leaving a `for await`. */
+   *  position); stop with `close()`, the signal, or by leaving a `for await`. A change stream never
+   *  ends by itself: a connection that is lost, or closed by anything else, throws a retryable
+   *  `UnavailableError`; open the stream again after the last position.
+   *
+   * @example
+   * ```ts
+   * import { OliviaDbClient } from "@olivia-db/client";
+   *
+   * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+   * const stream = await client.changeStream(["Shelf/*"], "now");
+   * console.log(stream.start, stream.startConfirmed);
+   * for await (const ev of stream.events) {
+   *   console.log(ev.id, ev.data);
+   *   break;
+   * }
+   * await stream.close();
+   * client.close();
+   * ```
+   */
   async changeStream(
     paths: string[],
     from: string,
@@ -1932,7 +2168,11 @@ export class OliviaDbClient {
         if (held) yield held;
         for (;;) {
           const e = await next();
-          if (e === null || e === undefined) return;
+          if (e === null || e === undefined) {
+            if (ac.signal.aborted) return;
+            // The stream never ends by itself: open it again from the last position (OliviaDB/oliviadb#1167).
+            throw dropped(new Error("the answer ended"), ac.signal);
+          }
           if (e.event === "error") throw streamError(e.data);
           // A resumed stream says `started` again; the start is the first one's.
           if (e.event !== "started") yield e;

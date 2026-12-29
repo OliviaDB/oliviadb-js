@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-oliviadb",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "n8n community node for OliviaDB: agent memory and agent state",
   "license": "Apache-2.0",
   "homepage": "https://olivia-db.com/",
@@ -32,7 +32,7 @@
     "test": "node --test test/*.test.mts"
   },
   "devDependencies": {
-    "n8n-workflow": "3.6.2"
+    "n8n-workflow": "3.7.3"
   },
   "peerDependencies": {
     "n8n-workflow": "*"

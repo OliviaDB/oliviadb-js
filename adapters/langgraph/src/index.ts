@@ -79,7 +79,9 @@ function required(config: RunnableConfig, name: "thread_id" | "checkpoint_id"): 
 const enc = (ns: string) => (ns === "" ? "-" : "~" + ns);
 const dec = (s: string) => (s === "-" ? "" : s.slice(1));
 
+/** Raised when `singleWriter` is enabled and two runs try to advance from the same parent checkpoint. */
 export class ConcurrentRunError extends Error {
+  /** Standard error name (`"ConcurrentRunError"`). */
   override readonly name = "ConcurrentRunError";
 }
 
@@ -89,6 +91,7 @@ export class ConcurrentRunError extends Error {
  * steps and would overwrite its values (OliviaDB/oliviadb#545). Start a new thread to fork.
  */
 export class LegacyThreadForkError extends Error {
+  /** Standard error name (`"LegacyThreadForkError"`). */
   override readonly name = "LegacyThreadForkError";
 }
 
@@ -118,19 +121,37 @@ export function readsPythonData(inner: SerializerProtocol): SerializerProtocol {
   };
 }
 
+/** Options for {@link OliviaDBSaver}. */
 export interface SaverOptions {
+  /** Namespace prefix in OliviaDB agent state (default `["langgraph", "default"]`). */
   root?: string[];
+  /** Custom LangGraph serializer (wrapped with {@link readsPythonData}). */
   serde?: SerializerProtocol;
   /** A checkpoint takes one child: a second run that continues from the same parent gets ConcurrentRunError. */
   singleWriter?: boolean;
 }
 
+/**
+ * LangGraph.js `BaseCheckpointSaver` storing checkpoints, channel blobs, and pending writes in OliviaDB agent state.
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbClient } from "@olivia-db/client";
+ * import { OliviaDBSaver } from "@olivia-db/langgraph";
+ * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+ * const saver = new OliviaDBSaver(client, { root: ["langgraph", "app"], singleWriter: true });
+ * console.log(saver.root);
+ * ```
+ */
 export class OliviaDBSaver extends BaseCheckpointSaver {
+  /** Namespace prefix in OliviaDB agent state. */
   readonly root: string[];
+  /** Whether concurrent runs continuing from the same parent checkpoint throw {@link ConcurrentRunError}. */
   readonly singleWriter: boolean;
   /** Characters of base64 per document (CHUNK; a test lowers it). */
   chunk = CHUNK;
 
+  /** Underlying OliviaDB HTTP client. */
   readonly client: OliviaDbClient;
 
   constructor(client: OliviaDbClient, o: SaverOptions = {}) {
@@ -254,6 +275,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     return t;
   }
 
+  /** Fetch the requested checkpoint tuple (or latest checkpoint for the thread), returning `undefined` if absent. */
   async getTuple(config: RunnableConfig): Promise<CheckpointTuple | undefined> {
     const thread = config.configurable?.thread_id as string | undefined | null;
     // No thread id: no checkpoint, and no request (a null in a namespace is refused by the server).
@@ -269,6 +291,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     return last.length ? this.tuple(thread, ns, last[0]) : undefined;
   }
 
+  /** Yield checkpoints matching `config` and `options` in reverse chronological order. */
   async *list(config: RunnableConfig, options?: CheckpointListOptions): AsyncGenerator<CheckpointTuple> {
     let limit = options?.limit;
     const filter = options?.filter;
@@ -354,6 +377,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
       yield await this.tuple(c.thread, c.ns, c.item);
   }
 
+  /** Persist a checkpoint, its updated channel blobs, and metadata; throws {@link ConcurrentRunError} or {@link LegacyThreadForkError} on conflict. */
   async put(
     config: RunnableConfig,
     checkpoint: Checkpoint,
@@ -406,7 +430,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     const where = this.p("claims", thread, enc(ns));
     const key = parent ?? "-";
     try {
-      await this.client.statePut({ namespace: where, key, value: { id: cid }, index: false, expected_version: 0 });
+      await this.client.statePut({ namespace: where, key, value: { id: cid }, index: false, expected_revision: 0 });
     } catch (e) {
       if (!(e instanceof OliviaDbError) || (e.status !== 409 && e.status !== 412)) throw e;
       const held = await this.client.stateGet(where, key);
@@ -418,6 +442,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     }
   }
 
+  /** Store pending intermediate channel writes for a task under an existing checkpoint. */
   async putWrites(config: RunnableConfig, writes: PendingWrite[], taskId: string, taskPath = ""): Promise<void> {
     const thread = required(config, "thread_id");
     const ns = (config.configurable?.checkpoint_ns as string | undefined) ?? "";
@@ -450,7 +475,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
           key: keyText([taskId, i]),
           value: rec,
           index: false,
-          ...(i >= 0 ? { expected_version: 0 } : {}),
+          ...(i >= 0 ? { expected_revision: 0 } : {}),
         });
       } catch (e) {
         if (!(e instanceof OliviaDbError) || e.status !== 409) throw e;
@@ -458,6 +483,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
     }
   }
 
+  /** Delete all checkpoints, claims, pending writes, and channel blobs for `threadId`. */
   async deleteThread(threadId: string): Promise<void> {
     checkKey("thread_id", threadId); // an empty id must not reach the namespace of every thread
     // The checkpoints go first: a thread that is half deleted has no checkpoint to resume from.
@@ -469,6 +495,7 @@ export class OliviaDBSaver extends BaseCheckpointSaver {
 
 // ---- the store ----------------------------------------------------------------------------------
 
+/** Options for {@link OliviaDBStore}. */
 export interface StoreOptions {
   /**
    * How a text query is ranked by the server: "hybrid" (default) fuses word matching (BM25) and the
@@ -489,7 +516,9 @@ export interface StoreOptions {
 
 const dateOf = (ms: number) => new Date(ms);
 
+/** Supported text ranking modes for {@link OliviaDBStore}. */
 export const SEARCH_MODES = ["hybrid", "semantic", "lexical"] as const;
+/** Text ranking mode accepted by {@link StoreOptions.searchMode}. */
 export type SearchMode = (typeof SEARCH_MODES)[number];
 
 /** An id, key or namespace component the server cannot keep: refused before any request (OliviaDB/oliviadb#431). */
@@ -507,17 +536,31 @@ function matches(c: MatchCondition, ns: readonly string[]): boolean {
   return p.every((a, i) => a === "*" || a === part[i]);
 }
 
-/** Long-term memory (BaseStore) in the layout of the Python package's OliviaDBStore: an item is the
- *  document `key` under `root + namespace`, its value the JSON value. The text of the item is indexed by the
- *  server (BM25, and its embedder for a query); the client-side embedding function of the Python package is
- *  not in this one (LangGraph.js's store interface has none), and its TTL is one default for all puts (`defaultTtl`). */
+/**
+ * Long-term memory (`BaseStore`) in the layout of the Python package's `OliviaDBStore`: an item is the
+ * document `key` under `root + namespace`, its value the JSON value. The text of the item is indexed by the
+ * server (BM25, and its embedder for a query); the client-side embedding function of the Python package is
+ * not in this one (LangGraph.js's store interface has none), and its TTL is one default for all puts (`defaultTtl`).
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbClient } from "@olivia-db/client";
+ * import { OliviaDBStore } from "@olivia-db/langgraph";
+ * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+ * const store = new OliviaDBStore(client, { searchMode: "hybrid" });
+ * await store.put(["users", "u1"], "prefs", { theme: "dark" });
+ * ```
+ */
 export class OliviaDBStore extends BaseStore {
+  /** Namespace prefix in OliviaDB agent state. */
   readonly root: string[];
 
+  /** Underlying OliviaDB HTTP client. */
   readonly client: OliviaDbClient;
 
   /** How a text query is ranked: see StoreOptions. */
   readonly searchMode: SearchMode;
+  /** Optional minimum relevance score filter for text searches. */
   readonly minScore: number | undefined;
   /** The TTL of a put, in milliseconds, or undefined. */
   readonly ttlMs: number | undefined;
@@ -554,6 +597,7 @@ export class OliviaDBStore extends BaseStore {
     };
   }
 
+  /** Execute a batch of LangGraph store operations (get, put, delete, search, list namespaces) against OliviaDB agent state. */
   async batch<Op extends Operation[]>(operations: Op): Promise<OperationResults<Op>> {
     const out: unknown[] = [];
     for (const op of operations) {

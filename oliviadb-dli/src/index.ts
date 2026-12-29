@@ -21,11 +21,29 @@
 import { Buffer } from "node:buffer";
 import { setTimeout as sleep } from "node:timers/promises";
 import { findAddon, loadAddon, type Blockers, type Coded, type Group } from "./addon.ts";
-import { AbendError, ArgumentError, LibraryError, LoadError, LockWaitError, LostError } from "./errors.ts";
+import {
+  AbendError,
+  ArgumentError,
+  LibraryError,
+  libraryError,
+  LoadError,
+  LockWaitError,
+  LostError,
+} from "./errors.ts";
 import { Thread } from "./thread.ts";
 import type { Method } from "./worker.ts";
 
-export * from "./errors.ts";
+export {
+  AbendError,
+  ArgumentError,
+  DliError,
+  ForbiddenError,
+  LibraryError,
+  LoadError,
+  LockWaitError,
+  LostError,
+  StoreDamagedError,
+} from "./errors.ts";
 export { Ssa } from "./ssa.ts";
 export { platform } from "./addon.ts";
 
@@ -41,6 +59,7 @@ export const Runtime = {
   /** ASCII, little-endian binary. */
   ASCII_LE: 2,
 } as const;
+/** Numeric runtime encoding identifier corresponding to {@link Runtime}. */
 export type Runtime = (typeof Runtime)[keyof typeof Runtime];
 
 /** A DL/I status code: two blanks on success, else two characters (GE, GB, II, ...). */
@@ -54,19 +73,42 @@ function check(r: Coded, what: string): void {
   if (r.rc === 0) return;
   const text = r.error ? `${what}: ${r.error}` : what;
   if (r.rc === -5) throw new LostError(text);
-  throw new LibraryError(text);
+  throw libraryError(text);
 }
 
+/** TLS and authentication options for {@link Library.connect}. */
 export interface ConnectOptions {
+  /** API key or bearer token secret. */
   key?: string;
+  /** Path to a file containing the API key or token. */
   keyFile?: string;
+  /** Path to a PEM certificate authority bundle to trust. */
   caFile?: string;
+  /** Expected TLS server name (SNI / certificate hostname). */
   serverName?: string;
+  /** Target store name on the remote DL/I server. */
   store?: string;
 }
 
-/** The loaded addon. */
+/**
+ * The loaded native DL/I addon (`dli.node`).
+ *
+ * @example
+ * ```ts
+ * import { Library, Runtime, Ssa } from "@olivia-db/dli";
+ * const lib = Library.load();
+ * const sys = await lib.open("store");
+ * await sys.loadLibrary("dli");
+ * const program = await sys.schedule("PARTPSB", Runtime.ASCII_BE);
+ * const io = Buffer.alloc(program.ioSize(1), " ");
+ * const status = await program.call(1, "GU", io, [new Ssa("PART").build()]);
+ * console.log(status);
+ * await program.terminate();
+ * await sys.close();
+ * ```
+ */
 export class Library {
+  /** Filesystem path of the loaded native addon. */
   readonly path: string;
   readonly #version: number;
 
@@ -83,6 +125,7 @@ export class Library {
     return new Library(findAddon());
   }
 
+  /** Return the C ABI version reported by the loaded native DL/I addon. */
   abiVersion(): number {
     return this.#version;
   }
@@ -148,10 +191,20 @@ export class System {
     return (await this.#thread.run("isRemote", this.#h())).value === 1;
   }
 
-  /** Client mode, after `LostError`: connect again (the same session) and say whether the last
-   *  commit point asked for committed. */
+  /** Client mode, after `LostError`: whether the last commit point asked for committed. With
+   *  several programs ask `Program.outcome()`: since C ABI 24 this one throws rather than choose
+   *  between two programs' commit points. */
   async outcome(): Promise<boolean> {
     const r = (await this.#thread.run("outcome", this.#h())).value as Coded;
+    if (r.rc === 1) return true;
+    check(r, "outcome");
+    return false;
+  }
+
+  async #programOutcome(id: number | undefined): Promise<boolean> {
+    const reply = id === undefined ? undefined : await this.#thread.run("programOutcome", this.#h(), id);
+    const r = reply?.value as Coded | undefined;
+    if (r === undefined) throw new LibraryError("Program.outcome() needs C ABI 24");
     if (r.rc === 1) return true;
     check(r, "outcome");
     return false;
@@ -192,7 +245,7 @@ export class System {
     const images = all.map((r) => r[1]);
     const { value } = await this.#thread.run("replaceRecords", this.#h(), dbd, segments, images, runtime, checkOnly);
     const r = value as Coded;
-    if (r.rc < 0) throw new LibraryError(`${what} ${dbd}: ${r.error}`);
+    if (r.rc < 0) throw libraryError(`${what} ${dbd}: ${r.error}`);
     return r.rc;
   }
 
@@ -244,7 +297,18 @@ export class System {
       for (let i = 0; i < masks!.length; i++) {
         sizes.push((await thread.run("ioSize", program, i)).value as number);
       }
-      const scheduled = new Program(thread, program, runtime, masks!, sizes, lockWaitMs, this.#programs, id, owner);
+      const scheduled = new Program(
+        thread,
+        program,
+        runtime,
+        masks!,
+        sizes,
+        lockWaitMs,
+        this.#programs,
+        id,
+        owner,
+        () => this.#programOutcome(id),
+      );
       if (id !== undefined) this.#programs.set(id, scheduled);
       return scheduled;
     } catch (e) {
@@ -276,7 +340,9 @@ export type ReadMember = readonly [pcb: number, func: string | Uint8Array, args:
  *  "Specifying the I/O PCB mask", Table 34 (page 208), and "Specifying the DB PCB mask", Table 35
  *  (page 212). Character fields are in the program's character set. */
 export class Pcb {
+  /** Raw bytes of the PCB mask copied after the last DL/I call. */
   readonly bytes: Buffer;
+  /** `true` when this mask is the I/O PCB rather than a database PCB. */
   readonly isIoPcb: boolean;
   readonly #bigEndian: boolean;
 
@@ -301,30 +367,37 @@ export class Pcb {
     return this.#bigEndian ? this.#db().readUInt32BE(at) : this.#db().readUInt32LE(at);
   }
 
+  /** DBD name (bytes 1-8 of the DB PCB mask); throws {@link ArgumentError} on an I/O PCB. */
   get dbdName(): Buffer {
     return this.#db().subarray(0, 8);
   }
 
+  /** Segment hierarchy level number (bytes 9-10 of the DB PCB mask); throws {@link ArgumentError} on an I/O PCB. */
   get level(): Buffer {
     return this.#db().subarray(8, 10);
   }
 
+  /** Processing options (`PROCOPT`, bytes 13-16 of the DB PCB mask); throws {@link ArgumentError} on an I/O PCB. */
   get processingOptions(): Buffer {
     return this.#db().subarray(12, 16);
   }
 
+  /** Name of the last retrieved segment (bytes 21-28 of the DB PCB mask); throws {@link ArgumentError} on an I/O PCB. */
   get segmentName(): Buffer {
     return this.#db().subarray(20, 28);
   }
 
+  /** Length in bytes of the current key feedback area (bytes 29-32 of the DB PCB mask). */
   get keyFeedbackLength(): number {
     return this.#word(28);
   }
 
+  /** Number of sensitive segments defined for this PCB (bytes 33-36 of the DB PCB mask). */
   get sensitiveSegments(): number {
     return this.#word(32);
   }
 
+  /** Concatenated key feedback bytes from the root to the current segment (bytes 37+). */
   get keyFeedback(): Buffer {
     return this.#db().subarray(36, 36 + this.keyFeedbackLength);
   }
@@ -333,6 +406,7 @@ export class Pcb {
 /** A scheduled program: its PCBs, its DL/I calls, its unit of work. Its operations run one at a
  *  time, in the order they are asked for. */
 export class Program {
+  /** Runtime encoding and byte-order mode configured when this program was scheduled. */
   readonly runtime: Runtime;
   readonly #thread: Thread;
   #handle: number | undefined;
@@ -346,6 +420,7 @@ export class Program {
   /** The library's number of this program, not reused within the process; undefined with a
    *  library older than C ABI 23. */
   readonly id: number | undefined;
+  readonly #outcome: () => Promise<boolean>;
 
   /** @internal */
   constructor(
@@ -358,6 +433,7 @@ export class Program {
     programs: Map<number, Program>,
     id: number | undefined,
     owner: unknown,
+    outcome: () => Promise<boolean>,
   ) {
     this.#thread = thread;
     this.#handle = handle;
@@ -368,6 +444,14 @@ export class Program {
     this.#programs = programs;
     this.id = id;
     this.owner = owner;
+    this.#outcome = outcome;
+  }
+
+  /** Client mode: whether this program's last commit point committed, false also when it asked
+   *  for none. Ask after `LostError` from a call, `sync` or `terminate` of this program; it answers
+   *  for this program alone, also after the program has ended. Needs C ABI 24. */
+  async outcome(): Promise<boolean> {
+    return this.#outcome();
   }
 
   #h(): number {
@@ -494,7 +578,7 @@ export class Program {
     if (rc === -2) throw new AbendError(g.abend);
     if (rc === -3) throw new LockWaitError("the call waits for a lock another program holds");
     if (rc === -5) throw new LostError(g.error);
-    if (rc < 0) throw new LibraryError(g.error);
+    if (rc < 0) throw libraryError(g.error);
     return status(rc);
   }
 
@@ -560,7 +644,7 @@ export class Program {
     if (layout.includes("\0")) throw new ArgumentError("the layout contains a NUL character");
     return this.#next(async () => {
       const r = (await this.#thread.run("callLayout", this.#h(), pcb, layout, variant)).value as Coded;
-      if (r.rc < 0) throw new LibraryError(`callLayout: ${r.error}`);
+      if (r.rc < 0) throw libraryError(`callLayout: ${r.error}`);
       return r.rc;
     });
   }

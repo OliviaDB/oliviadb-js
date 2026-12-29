@@ -17,14 +17,14 @@ function client(sent: unknown[]) {
   return new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 });
 }
 
-test("statePut sends expected_revision and maps the deprecated expected_version to it", async () => {
+test("statePut sends the guard under the name every server reads", async () => {
   const sent: any[] = [];
   const c = client(sent);
   const r = await c.statePut({ namespace: ["n"], key: "k", value: 1, expected_revision: 1 });
   assert.equal(r.revision, 2);
   await c.statePut({ namespace: ["n"], key: "k", value: 1, expected_version: 0 });
   assert.deepEqual(
-    sent.map((b) => [b.expected_revision, "expected_version" in b]),
+    sent.map((b) => [b.expected_version, "expected_revision" in b]),
     [
       [1, false],
       [0, false],

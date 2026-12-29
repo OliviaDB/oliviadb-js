@@ -1,6 +1,6 @@
 {
   "name": "@olivia-db/letta-code",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Letta Code mod: archival memory in OliviaDB",
   "license": "Apache-2.0",
   "homepage": "https://olivia-db.com/",

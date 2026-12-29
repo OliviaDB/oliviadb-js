@@ -7,10 +7,17 @@
  */
 import { brandErrors } from "./brand.ts";
 import type { Outcome } from "./index.ts";
-import { ConditionFailedError, OliviaDbError } from "./index.ts";
+import { cutKeyed, sendBatch } from "./batching.ts";
+import { type Outcome as NodeOutcome, outcomeOf } from "./outcome.ts";
+import type { BatchResult } from "./batching.ts";
+import type { ItemOutcome } from "./dsl.ts";
+import { ConditionFailedError, OliviaDbError, OutcomeUnknownError } from "./index.ts";
 import {
   Db,
   DecodeError,
+  TxnClosedError,
+  InvalidCursorError,
+  emptyKey,
   Instant,
   nodeType,
   Path,
@@ -30,6 +37,14 @@ import {
 } from "./dsl.ts";
 export { declaredCondition, type DeclaredCondition } from "./dsl.ts";
 export type { CanWatch } from "./dsl.ts";
+export { InvalidCursorError, TxnClosedError } from "./dsl.ts";
+import { NOT_A_CURSOR, readCursor, writeCursor, type ListingIdentity } from "./cursor.ts";
+import { decodeKeyPart, encodeKeyPart, keyOfPath, nodeKeyOf, type KeyClass } from "./nodekey.ts";
+export { decodeKeyPart, encodeKeyPart, type KeyClass } from "./nodekey.ts";
+export { VERSION } from "./version.ts";
+
+/** The API 2 runtime interface number checked by generated TypeScript code when it loads. */
+export const RUNTIME_ABI = 2;
 
 // ---- Version (6.1) ----
 
@@ -38,6 +53,15 @@ const U64_MAX = (1n << 64n) - 1n;
 /**
  * A commit's read snapshot: an unsigned 64-bit value, opaque, no default, read from the wire
  * losslessly. Canonical decimal text, strict equality, unsigned order.
+ *
+ * @example
+ * ```ts
+ * import { Version } from "@olivia-db/client/v2";
+ *
+ * const v1 = Version.parse("42");
+ * const v2 = Version.fromJson("9007199254740993");
+ * console.log(v1.compare(v2), v1.equals(v2), v2.toJSON());
+ * ```
  */
 export class Version {
   /** Says to the version 1 client that this is a version (it is passed as it is). */
@@ -85,6 +109,7 @@ export class Version {
     if (v === undefined || v === null) throw new DecodeError(`version member ${JSON.stringify(name)} is missing`);
     return Version.fromJson(v);
   }
+  /** Return `true` when `o` represents the exact same unsigned 64-bit version. */
   equals(o: Version): boolean {
     return this.#bits === o.#bits;
   }
@@ -92,9 +117,11 @@ export class Version {
   compare(o: Version): -1 | 0 | 1 {
     return this.#bits < o.#bits ? -1 : this.#bits > o.#bits ? 1 : 0;
   }
+  /** Return the decimal string representation of this version. */
   toString(): string {
     return this.#bits.toString();
   }
+  /** Serialize this version as a decimal string to avoid IEEE 754 precision loss. */
   toJSON(): string {
     return this.#bits.toString();
   }
@@ -119,6 +146,7 @@ export function parseJson(text: string): unknown {
 /** At most 63 digits, the widest `decimal(p, s)` of the schema language. */
 export const MAX_DIGITS = 63;
 
+/** Rounding policy accepted by {@link Decimal.round}, {@link Decimal.mul}, and {@link Decimal.div}. */
 export type RoundingMode = "exact" | "down" | "up" | "floor" | "ceiling" | "half-up" | "half-even";
 
 function pow10(n: number): bigint {
@@ -133,7 +161,16 @@ let decimalGate = false;
 
 const ROUNDING_MODES: readonly string[] = ["exact", "down", "up", "floor", "ceiling", "half-up", "half-even"];
 
-/** An exact decimal: `unscaled` times ten to the power of minus `scale`. A `number` is never accepted. */
+/**
+ * An exact decimal: `unscaled` times ten to the power of minus `scale`. A `number` is never accepted.
+ *
+ * @example
+ * ```ts
+ * import { Decimal } from "@olivia-db/client/v2";
+ * const price = Decimal.parse("19.95").add(Decimal.fromInt(2));
+ * console.log(price.toString());
+ * ```
+ */
 export class Decimal {
   readonly #unscaled: bigint;
   readonly #scale: number;
@@ -169,10 +206,12 @@ export class Decimal {
     const n = BigInt(m[2] + frac);
     return Decimal.checked(m[1] ? -n : n, frac.length);
   }
+  /** Create an exact decimal from a safe JS integer or `bigint` with scale 0. Throws `RangeError` if `v` is not a safe integer. */
   static fromInt(v: number | bigint): Decimal {
     if (typeof v === "number" && !Number.isSafeInteger(v)) throw new RangeError("Decimal.fromInt: not a safe integer");
     return Decimal.checked(BigInt(v), 0);
   }
+  /** Create an exact decimal from sign, unsigned digit string, and fractional `scale`. Throws {@link DecodeError} on invalid digits or overflow. */
   static fromDigits(negative: boolean, magnitude: string, scale: number): Decimal {
     if (typeof magnitude !== "string" || !/^\d+$/.test(magnitude))
       throw new DecodeError(`${JSON.stringify(String(magnitude).slice(0, 80))} is not decimal digits`);
@@ -181,9 +220,11 @@ export class Decimal {
     const n = BigInt(magnitude);
     return Decimal.checked(negative ? -n : n, scale);
   }
+  /** Number of fractional decimal places. */
   get scale(): number {
     return this.#scale;
   }
+  /** Return `true` when this decimal equals zero (regardless of scale). */
   isZero(): boolean {
     return this.#unscaled === 0n;
   }
@@ -196,17 +237,21 @@ export class Decimal {
     const [a, b] = this.#aligned(o);
     return a < b ? -1 : a > b ? 1 : 0;
   }
+  /** Return `true` when `o` has the same numeric value (ignoring scale). */
   eq(o: Decimal): boolean {
     return this.compare(o) === 0;
   }
+  /** Add `o` with exact decimal arithmetic; throws {@link DecodeError} on digit overflow. */
   add(o: Decimal): Decimal {
     const [a, b, s] = this.#aligned(o);
     return Decimal.checked(a + b, s);
   }
+  /** Subtract `o` with exact decimal arithmetic; throws {@link DecodeError} on digit overflow. */
   sub(o: Decimal): Decimal {
     const [a, b, s] = this.#aligned(o);
     return Decimal.checked(a - b, s);
   }
+  /** Negate this decimal, keeping zero unsigned. */
   neg(): Decimal {
     return Decimal.checked(-this.#unscaled, this.#scale);
   }
@@ -272,54 +317,9 @@ export class Decimal {
     const i = d.length - this.#scale;
     return `${neg ? "-" : ""}${d.slice(0, i)}${this.#scale > 0 ? "." + d.slice(i) : ""}`;
   }
+  /** Serialize as exact decimal text for `JSON.stringify`. */
   toJSON(): string {
     return this.toString();
-  }
-}
-
-// ---- key text (4.2) ----
-
-/** RFC 3986 unreserved characters except `~`, which is the reserved marker of ordered addressing. */
-const UNRESERVED = /[A-Za-z0-9\-._]/;
-
-/** One part, UTF-8 percent-encoded once, upper-case hex; everything but the unreserved set is encoded. */
-export function encodeKeyPart(part: string): string {
-  let out = "";
-  for (const b of new TextEncoder().encode(part)) {
-    const c = String.fromCharCode(b);
-    out += b < 128 && UNRESERVED.test(c) ? c : "%" + b.toString(16).toUpperCase().padStart(2, "0");
-  }
-  return out;
-}
-
-/** The inverse of `encodeKeyPart`; refuses anything the encoder would not have written. */
-export function decodeKeyPart(text: string): string {
-  const bytes: number[] = [];
-  for (let i = 0; i < text.length;) {
-    const c = text[i];
-    if (c === "%") {
-      const hex = text.slice(i + 1, i + 3);
-      if (!/^[0-9A-Fa-f]{2}$/.test(hex))
-        throw new DecodeError(`key text has a bad percent escape near ${JSON.stringify(text.slice(i, i + 3))}`);
-      const v = parseInt(hex, 16);
-      if (/[a-f]/.test(hex) || (v < 128 && UNRESERVED.test(String.fromCharCode(v)))) {
-        throw new DecodeError(`key text escape %${hex} is not canonical (upper-case hex, only for bytes that need it)`);
-      }
-      bytes.push(v);
-      i += 3;
-    } else if (UNRESERVED.test(c)) {
-      bytes.push(c.charCodeAt(0));
-      i += 1;
-    } else {
-      throw new DecodeError(
-        `key text has the raw character ${JSON.stringify(String.fromCodePoint(text.codePointAt(i) ?? 63))}, which must be percent-encoded`,
-      );
-    }
-  }
-  try {
-    return new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array(bytes));
-  } catch {
-    throw new DecodeError("a key part is not UTF-8 after decoding");
   }
 }
 
@@ -345,7 +345,10 @@ export interface RetryBudget {
   readonly maxSends: number;
 }
 
-/** @deprecated since 0.7.0: no client call uses it (a v2 call is sent once, a keyed one again under its key); it goes in 0.8. */
+/**
+ * Preset retry budgets for {@link runRetry}.
+ * @deprecated since 0.7.0: no client call uses it (a v2 call is sent once, a keyed one again under its key); it goes in 0.8.
+ */
 export const RetryBudgets = {
   /** One send, no wait: the default of every v2 call. */
   single: { deadlineMs: 0, maxSends: 1 } as RetryBudget,
@@ -353,12 +356,14 @@ export const RetryBudgets = {
   background: { deadlineMs: 15_000, maxSends: 5 } as RetryBudget,
 };
 
+/** Whether a retryable call is a `"read"` or a `"write"` (lost writes are never retried). */
 export type CallKind = "read" | "write";
 
 const attemptToken = Symbol("attempt");
 
 /** Permission to send once. Only the controller makes one; a transport takes it before any I/O. */
 export class Attempt {
+  /** One-based sequence number of this send attempt. */
   readonly number: number;
   constructor(token: symbol, n: number) {
     if (token !== attemptToken) throw new TypeError("an Attempt is made by the retry controller only");
@@ -375,6 +380,7 @@ export type AttemptFailure<E> =
 
 /** What a transport throws when an attempt fails: the failure and what it means for a retry. */
 export class AttemptFailed<E> extends Error {
+  /** Classified failure outcome reported by the transport for this attempt. */
   readonly failure: AttemptFailure<E>;
   constructor(failure: AttemptFailure<E>) {
     super(`attempt failed (${failure.kind})`);
@@ -384,8 +390,11 @@ export class AttemptFailed<E> extends Error {
 
 /** What the controller ends with. */
 export class RetryError<E> extends Error {
+  /** Why retrying stopped (`"outcome-unknown"`, `"rate-limited"`, `"exhausted"`, or `"failed"`). */
   readonly reason: "outcome-unknown" | "rate-limited" | "exhausted" | "failed";
+  /** Underlying transport or server error from the last attempt. */
   readonly error: E;
+  /** Optional server-suggested retry delay in milliseconds when rate-limited. */
   readonly retryAfterMs?: number;
   constructor(reason: RetryError<E>["reason"], error: E, retryAfterMs?: number) {
     super(`${reason}: ${(error as { message?: string })?.message ?? String(error)}`);
@@ -395,22 +404,26 @@ export class RetryError<E> extends Error {
   }
 }
 
+/** Event emitted before sleeping between retry attempts in {@link runRetry}. */
 export interface RetryEvent {
   readonly afterSend: number;
   readonly waitMs: number;
 }
 
+/** Counters accumulated across attempts by {@link runRetry}. */
 export interface RetryStats {
   sends: number;
   retries: number;
   waitedMs: number;
 }
 
+/** Monotonic clock and sleep abstraction for {@link runRetry}. */
 export interface Clock {
   now(): number;
   sleep(ms: number): Promise<void>;
 }
 
+/** Default {@link Clock} backed by `process.hrtime.bigint()` and `setTimeout`. */
 export const systemClock: Clock = {
   now: () => Number(process.hrtime.bigint() / 1_000_000n),
   sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
@@ -477,6 +490,7 @@ export async function runRetry<T, E>(
 export type Reported<T> =
   { kind: "value"; value: T } | { kind: "omitted" } | { kind: "undecodable"; reason: string } | { kind: "unreported" };
 
+/** Constructors and helpers for {@link Reported} write-result values. */
 export const Reported = {
   value: <T>(value: T): Reported<T> => ({ kind: "value", value }),
   omitted: { kind: "omitted" } as const,
@@ -492,6 +506,7 @@ export const Reported = {
  * public constructor taking a raw day count (`new PlainDate(2026)` is 1975-07-20, not a year).
  */
 export type PlainDate = LegacyPlainDate;
+/** Checked {@link PlainDate} factories (`of`, `parse`, `fromEpochDays`). */
 export const PlainDate = {
   of: (y: number, m: number, d: number): PlainDate => LegacyPlainDate.of(y, m, d),
   parse: (s: string): PlainDate => LegacyPlainDate.parse(s),
@@ -595,9 +610,11 @@ export class Masked {
   constructor(text: string) {
     this.#text = text;
   }
+  /** Return the server-masked display text. */
   display(): string {
     return this.#text;
   }
+  /** Return the server-masked display text. */
   toString(): string {
     return this.#text;
   }
@@ -609,6 +626,7 @@ export class Masked {
   equals(other: Masked): boolean {
     return this.#text === other.#text;
   }
+  /** Read-only wire codec for masked display strings (refuses encoding back to the server). */
   static readonly codec: Codec<Masked> = {
     name: "masked",
     decode: (v) => (typeof v === "string" ? new Masked(v) : bad("masked text", v)),
@@ -625,6 +643,7 @@ export class Ref<T = unknown> {
   constructor(text: string) {
     this.#text = text;
   }
+  /** Return the raw wire key text of this reference. */
   text(): string {
     return this.#text;
   }
@@ -632,12 +651,15 @@ export class Ref<T = unknown> {
   key(): string[] {
     return this.#text === "" ? [] : this.#text.split(/[/,]/).map(decodeURIComponent);
   }
+  /** Return `true` when `o` points to the exact same wire reference text. */
   equals(o: Ref<T>): boolean {
     return this.#text === o.#text;
   }
+  /** Return the raw wire key text of this reference. */
   toString(): string {
     return this.#text;
   }
+  /** Wire codec for encoding and decoding untyped {@link Ref} values. */
   static readonly codec: Codec<Ref> = {
     name: "ref",
     decode: (v) => (typeof v === "string" ? new Ref(v) : bad("reference", v)),
@@ -651,6 +673,7 @@ export class Ref<T = unknown> {
 
 /** A cell of a patch: leave the field, set it, or clear it (an optional field only). */
 export type Change<T> = { kind: "keep" } | { kind: "set"; value: T } | { kind: "clear" };
+/** Constructors for {@link Change} patch cells (`keep`, `clear`, `set`). */
 export const Change = {
   keep: { kind: "keep" } as const,
   clear: { kind: "clear" } as const,
@@ -703,10 +726,25 @@ export interface FindAnswer<T> {
  * request carries). The server chooses the index and refuses (422 `no-index`) a question no
  * synchronous index serves. Send `typePath`, `by` and `key` with `NativeClient.find` (or
  * `GET /v1/find`) and give the answer to `answer`.
+ *
+ * @example
+ * ```ts
+ * import { Find } from "@olivia-db/client/v2";
+ *
+ * const q = new Find("Customer", ["email"], ["ann@example.com"], (n) => (n as { key: { id: string } }).key.id);
+ * const ans = q.answer({
+ *   index: "customer_by_email",
+ *   items: [{ path: "Customer/C1", record: "Customer/C1", node: { key: { id: "C1" } } }],
+ * });
+ * console.log(ans.index, ans.hits[0].root);
+ * ```
  */
 export class Find<T> {
+  /** Schema type path of the indexed node type being searched. */
   readonly typePath: string;
+  /** Ordered field names matched by the find query. */
   readonly by: readonly string[];
+  /** Encoded string values corresponding to each field in {@link by}. */
   readonly key: readonly string[];
   private readonly root: (node: unknown) => T;
 
@@ -720,18 +758,29 @@ export class Find<T> {
     this.root = root;
   }
 
-  /** Reads the JSON answer of the request. */
+  /** Reads the JSON answer of the request, in either the canonical `shape=v2` form
+   *  (`items`/`node`) or the deprecated v1 form (`results`/`root`). */
   answer(v: unknown): FindAnswer<T> {
     const text = (x: unknown, what: string): string => {
       if (typeof x !== "string") throw new DecodeError(`find answer: ${what} is missing`);
       return x;
     };
-    const a = v as { index?: unknown; next?: unknown; results?: unknown } | null;
-    if (!Array.isArray(a?.results)) throw new DecodeError("find answer: results is missing");
-    const hits = (a.results as Record<string, unknown>[]).map((r) => ({
+    const a = v as { index?: unknown; next?: unknown; results?: unknown; items?: unknown } | null;
+    let raw: Record<string, unknown>[];
+    let nodeKey: "root" | "node";
+    if (Array.isArray(a?.results)) {
+      raw = a.results as Record<string, unknown>[];
+      nodeKey = "root";
+    } else if (Array.isArray(a?.items)) {
+      raw = a.items as Record<string, unknown>[];
+      nodeKey = "node";
+    } else {
+      throw new DecodeError("find answer: results or items is missing");
+    }
+    const hits = raw.map((r) => ({
       path: text(r.path, "path"),
       record: text(r.record, "record"),
-      root: r.root === undefined || r.root === null ? undefined : this.root(r.root),
+      root: r[nodeKey] === undefined || r[nodeKey] === null ? undefined : this.root(r[nodeKey]),
     }));
     return { index: text(a.index, "index"), hits, next: typeof a.next === "string" ? a.next : undefined };
   }
@@ -815,6 +864,7 @@ export function nodePath(...keys: NodeKey[]): string {
     const wire = { ...k.wire };
     const twin = wire["~"];
     delete wire["~"];
+    if (Object.values(wire).includes("")) throw emptyKey(k.tpath);
     let level = Object.values(wire)
       .map((p) => encodeKeyPart(typeof p === "string" ? p : String(p)))
       .join(",");
@@ -866,6 +916,8 @@ export function condValue<T>(x: NoInfer<T | Cmp<T>>, c: Codec<T>): unknown {
 /** What one operation of a write did. */
 export interface Result {
   readonly op: string;
+  /** What happened to the node (`sdk-dsl.md` 3.10). */
+  readonly outcome: NodeOutcome;
   readonly path: string | undefined;
   readonly values: Record<string, unknown> | undefined;
 }
@@ -884,14 +936,26 @@ export interface Handle<T> {
 
 /** A write's answer: the version it was committed at, one result per operation, and `replayed`. */
 export class Written2 {
+  /** Store version at which this transaction committed. */
   readonly version: Version;
+  /** Per-operation commit results in transaction order. */
   readonly results: readonly Result[];
+  /** `true` when the server replayed a previously committed idempotent transaction, else `false` or `undefined`. */
   readonly replayed: boolean | undefined;
+  /** The typed key of the node of the step `step` (`Txn2.lastStep`): its own key parts, also the one the
+   *  server assigned, and a twin's identity. */
+  nodeKey<K>(step: number, key: KeyClass<K>): K {
+    const r = this.results[step];
+    if (!r) throw new DecodeError(`the answer has no result ${step}`);
+    return nodeKeyOf(key, r.path);
+  }
+
   constructor(v: unknown) {
     const a = v as { version?: unknown; results?: unknown; replayed?: unknown } | null;
     this.version = Version.fromJson(a?.version);
     this.results = (Array.isArray(a?.results) ? (a.results as Record<string, unknown>[]) : []).map((r) => ({
       op: typeof r.op === "string" ? r.op : "",
+      outcome: outcomeOf(typeof r.op === "string" ? r.op : ""),
       path: typeof r.path === "string" ? r.path : undefined,
       values: r.values !== null && typeof r.values === "object" ? (r.values as Record<string, unknown>) : undefined,
     }));
@@ -905,23 +969,6 @@ export class Written2 {
     const last = h.keys[h.keys.length - 1];
     return h.read.fromWire({ key: r.path !== undefined ? keyOfPath(last, r.path) : last.wire, fields: r.values });
   }
-}
-
-/** The key object of the node an answer's `path` names (the last level's parts in the order of the key's `names`;
- *  `~ordinal` of a twin): an auto-key insert learns its key this way. */
-function keyOfPath(key: NodeKey, path: string): Record<string, unknown> {
-  const names = key.names ?? Object.keys(key.wire).filter((n) => n !== "~");
-  const last = path.slice(path.lastIndexOf("/") + 1);
-  const tilde = last.indexOf("~");
-  const parts = (tilde < 0 ? last : last.slice(0, tilde)).split(",").map(decodeKeyPart);
-  if (parts.length !== names.length)
-    throw new DecodeError(
-      `the answer's path ${JSON.stringify(path)} has ${parts.length} key parts, ${names.length} expected`,
-    );
-  const out: Record<string, unknown> = {};
-  names.forEach((n, i) => (out[n] = parts[i]));
-  if (tilde >= 0) out["~"] = decodeKeyPart(last.slice(tilde + 1));
-  return out;
 }
 
 /** The conditions of a write. `returning`: a read class (the node comes back as that type), `true`, or field names. */
@@ -976,8 +1023,11 @@ const OPS: unique symbol = Symbol("oliviadb.txn-ops");
 
 /** A value `Txn2.updateAs` bound to a name; `valueIn` reads it from the answer. */
 export class Bound {
+  /** Variable name bound by `Txn2.updateAs` for later operations in the same transaction. */
   readonly name: string;
+  /** Zero-based index of the `updateAs` operation in the transaction. */
   readonly op: number;
+  /** Wire field name whose updated value was bound. */
   readonly field: string;
   constructor(name: string, op: number, field: string) {
     this.name = name;
@@ -996,9 +1046,30 @@ function childPath(tpath: string, parents: NodeKey[], part: string): string {
   return `${above}${encodeKeyPart(tpath.slice(tpath.lastIndexOf("/") + 1))}/${part}`;
 }
 
-/** The operations of one transaction. */
+/**
+ * The operations of one transaction.
+ *
+ * @example
+ * ```ts
+ * import { idempotencyKey } from "@olivia-db/client/v2";
+ * import type { Db2, Txn2 } from "@olivia-db/client/v2";
+ *
+ * async function runKeyed(db: Db2): Promise<void> {
+ *   const key = idempotencyKey("post_entry", "ref-42");
+ *   const written = await db.transaction(
+ *     async (tx: Txn2) => {
+ *       tx.idempotencyKey = key;
+ *     },
+ *     { idempotencyKey: key },
+ *   );
+ *   console.log(written.version.toString(), written.replayed);
+ * }
+ * ```
+ */
 export class Txn2 {
   readonly [OPS]: Record<string, unknown>[] = [];
+  #sealed = false;
+  /** Optional idempotency key making transaction retries safe across transient failures. */
   idempotencyKey: string | undefined;
   /** The transaction handle the caller gave (`transaction(.., { txnId })`). */
   txnId: string | undefined;
@@ -1040,16 +1111,32 @@ export class Txn2 {
     return v;
   }
 
+  /** @internal No operation is taken from here on: the transaction was sent, or its run has ended. */
+  seal(): void {
+    this.#sealed = true;
+  }
+
+  #add(op: Record<string, unknown>): void {
+    if (this.#sealed) throw new TxnClosedError();
+    this[OPS].push(op);
+  }
+
+  /** The number of the step just made: the place of its result in `Written2.results`. */
+  lastStep(): number {
+    if (this[OPS].length === 0) throw new DecodeError("the transaction has no step yet");
+    return this[OPS].length - 1;
+  }
+
   /** The transaction applies only if the node is as it was at `version` (412 otherwise). */
   unchangedSince(keys: NodeKey[], version: Version): void {
-    this[OPS].push({ op: "unchanged", path: nodePath(...keys), since: version.toString() });
+    this.#add({ op: "unchanged", path: nodePath(...keys), since: version.toString() });
   }
 
   /** The transaction applies only if the node **and everything under it** is as it was at `version`: a child
    *  added, changed or removed since is a change (412). The server refuses it under a profile with `rows`
    *  rules in the aggregate and above 100,000 nodes. */
   unchangedSinceAggregate(keys: NodeKey[], version: Version): void {
-    this[OPS].push({ op: "unchanged", path: nodePath(...keys), since: version.toString(), scope: "aggregate" });
+    this.#add({ op: "unchanged", path: nodePath(...keys), since: version.toString(), scope: "aggregate" });
   }
 
   /** Read the node, give its model to `f`, and write the patch `f` returns on the condition that the node is
@@ -1077,7 +1164,7 @@ export class Txn2 {
     const cond = codec.toCond(where);
     if (Object.keys(cond).length === 0)
       throw new DecodeError("check: the condition names no field, so it would check nothing");
-    this[OPS].push({ op: "check", path: nodePath(...keys), where: cond });
+    this.#add({ op: "check", path: nodePath(...keys), where: cond });
   }
 
   /** An update whose `add` of `field` (the wire name) is bound to `name` (letters, digits, `_`): a later
@@ -1123,6 +1210,7 @@ export class Txn2 {
     return stated.length > 0 && stated.every((g) => this.#seen.has(g));
   }
 
+  /** Queue an insert of `draft` at `keys` in this transaction; with `returning`, returns a typed handle. */
   insert<D, T = unknown>(
     draft: D,
     toFields: (d: D) => Record<string, unknown>,
@@ -1170,7 +1258,7 @@ export class Txn2 {
     g: Guards<T>,
   ): Handle<T> | undefined {
     const read = readOf(g.returning);
-    this[OPS].push({ op, path, fields: toFields(draft), ...guardsBody(g, true, path) });
+    this.#add({ op, path, fields: toFields(draft), ...guardsBody(g, true, path) });
     return read ? { index: this[OPS].length - 1, read, keys } : undefined;
   }
 
@@ -1190,10 +1278,11 @@ export class Txn2 {
     const body: Record<string, unknown> = {};
     if (Object.keys(fields).length > 0 || Object.keys(add).length === 0) body.fields = fields;
     if (Object.keys(add).length > 0) body.add = add;
-    this[OPS].push({ op: "update", path: nodePath(...keys), ...body, ...guardsBody(g, true, nodePath(...keys)) });
+    this.#add({ op: "update", path: nodePath(...keys), ...body, ...guardsBody(g, true, nodePath(...keys)) });
     return read ? { index: this[OPS].length - 1, read, keys } : undefined;
   }
 
+  /** Queue a delete of the node at `keys` with optional guards (`ifExists: true` ignores 404). */
   delete(keys: Target<CanDelete>, g: Guards<unknown> & { ifExists?: boolean } = {}): void {
     const op: Record<string, unknown> = {
       op: "delete",
@@ -1201,7 +1290,7 @@ export class Txn2 {
       ...guardsBody(g, false, nodePath(...keys)),
     };
     if (g.ifExists) op.if_exists = true;
-    this[OPS].push(op);
+    this.#add(op);
   }
 }
 
@@ -1210,7 +1299,9 @@ export class Txn2 {
 /** A field of the read type `R` that the profile shows as stored: `Db2.groupBy` takes it. */
 export class GroupField<R, T> {
   declare readonly _read?: (r: R) => R;
+  /** Wire field name or grouping expression (`year(f)`, `month(f)`, `day(f)`). */
   readonly name: string;
+  /** Wire codec used to decode values of this field in aggregate results. */
   readonly codec: Codec<T>;
   constructor(name: string, codec: Codec<T>) {
     this.name = name;
@@ -1358,21 +1449,32 @@ async function* aggregates<T, R>(
 
 /** Where a listing goes on: opaque text, to be stored and given back to `after`. */
 export class Cursor {
+  /** Opaque hex-encoded cursor token carrying listing identity, order, snapshot version, and key. */
   readonly text: string;
   constructor(text: string) {
     this.text = text;
   }
+  /** Return the opaque cursor text string. */
   toString(): string {
     return this.text;
   }
 }
 
-function cursorOf(parts: [string, string, string, string]): Cursor {
-  const bytes = new TextEncoder().encode(JSON.stringify(parts));
-  return new Cursor([...bytes].map((b) => b.toString(16).padStart(2, "0")).join(""));
+/** What a cursor of `l` is bound to. */
+function identity<T>({ spec, options: o }: Listing<T, never, never>): ListingIdentity {
+  return [
+    spec.path,
+    spec.index?.name ?? null,
+    spec.index?.key ?? null,
+    o.from ?? null,
+    o.to ?? null,
+    o.desc ? "desc" : "asc",
+    o.where ?? null,
+  ];
 }
 
-function cursorParts(c: Cursor): [string, string, string, string] {
+/** `[listing, order, state, next]` of a cursor of a 0.7.0 client: hex of a JSON array, no checksum. */
+function olderParts(c: Cursor): [string, string, string, string] | undefined {
   try {
     if (/^(?:[0-9a-f]{2})+$/.test(c.text)) {
       const bytes = Uint8Array.from(c.text.match(/../g) as string[], (h) => parseInt(h, 16));
@@ -1383,7 +1485,7 @@ function cursorParts(c: Cursor): [string, string, string, string] {
   } catch {
     // Not the text of a cursor.
   }
-  throw new DecodeError("this text is not a cursor of a listing");
+  return undefined;
 }
 
 /** The text of a `from`/`to` bound: the leading key parts that are given, in the key's order. */
@@ -1428,9 +1530,26 @@ interface ListSpec<T> {
   grantLimit?: number;
 }
 
-/** One listing a profile grants, made by the generated `list...` function: the options are methods that each
- *  return a new listing; `Db2.list` reads a page, `Db2.all` every item. `B` is what `from` and `to` take, `C`
- *  the condition `where` takes (`never`: the listing has none). */
+/**
+ * One listing a profile grants, made by the generated `list...` function: the options are methods that each
+ * return a new listing; `Db2.list` reads a page, `Db2.all` every item. `B` is what `from` and `to` take, `C`
+ * the condition `where` takes (`never`: the listing has none).
+ *
+ * @example
+ * ```ts
+ * import { Cursor, Version } from "@olivia-db/client/v2";
+ * import type { Db2, Listing } from "@olivia-db/client/v2";
+ *
+ * async function readPages<T>(db: Db2, base: Listing<T, string, never>): Promise<void> {
+ *   const first = await db.list(base.from("A").to("Z").descending().limit(25).asOf(Version.parse("7")));
+ *   console.log(first.items.length, first.hasMore);
+ *   if (first.cursor) {
+ *     const next = await db.list(base.after(new Cursor(first.cursor.text)).limit(25));
+ *     console.log(next.items.length);
+ *   }
+ * }
+ * ```
+ */
 export class Listing<T, B, C> {
   /** @internal */
   readonly spec: ListSpec<T>;
@@ -1555,6 +1674,7 @@ export class Page<T> {
     this.version = version;
     this.listing = listing;
   }
+  /** `true` when another page may follow (`cursor !== undefined`). */
   get hasMore(): boolean {
     return this.cursor !== undefined;
   }
@@ -1570,12 +1690,19 @@ async function readPage<T>(t: V2Transport, l: Listing<T, never, never>): Promise
   if (o.from !== undefined) q.from = o.from;
   if (o.to !== undefined) q.to = o.to;
   if (o.after !== undefined) {
-    const [of, was, version, after] = cursorParts(o.after);
-    if (of !== id || was !== order)
-      throw new DecodeError(`the cursor is of another listing or order (${of} ${was}), not of ${id} ${order}`);
+    let found = readCursor(identity(l), o.after.text);
+    if (found === undefined) {
+      const older = olderParts(o.after);
+      if (older === undefined) throw new InvalidCursorError(NOT_A_CURSOR);
+      const [of, was, state, next] = older;
+      if (of !== id || was !== order)
+        throw new InvalidCursorError(`the cursor is of another listing or order (${of} ${was}), not of ${id} ${order}`);
+      found = [state, next];
+    }
+    const [version, after] = found;
     pinned ??= version === "" ? undefined : version;
     if (pinned === undefined && o.snapshot === "required")
-      throw new DecodeError("the cursor carries no state: it is of a listing read without one");
+      throw new InvalidCursorError("the cursor carries no state: it is of a listing read without one");
     oneState = pinned !== undefined;
     q.after = after;
   }
@@ -1600,12 +1727,10 @@ async function readPage<T>(t: V2Transport, l: Listing<T, never, never>): Promise
     version = Version.parse(String(page.version));
   }
   if (pinned === undefined && (spec.stateAllowed || o.snapshot === "required")) pinned = version.toString();
-  const cursor = next === undefined ? undefined : cursorOf([id, order, pinned ?? "", next]);
+  const cursor = next === undefined ? undefined : new Cursor(writeCursor(identity(l), pinned ?? "", next));
   return new Page(items, cursor, oneState, version, l);
 }
 
-/** Sends version 2 keys, drafts, patches and finds. `client` is an `OliviaDbClient` (HTTP), a native client or
- *  an in-process one; a refusal rejects with the client's `OliviaDbError` family. */
 /** A `ref` field of the items of a page, made by the generated `...Include` objects: `Db2.include` reads the
  *  nodes it names (spec sdk-dsl.md 3.7). */
 export class Include<T, R> {
@@ -1613,6 +1738,7 @@ export class Include<T, R> {
   readonly target: string;
   /** The reference's text of one item; `undefined` when unset. */
   readonly ref: (item: T) => string | undefined;
+  /** Generated reader used to decode each referenced target node. */
   readonly read: ReadOf<R>;
   constructor(target: string, ref: (item: T) => string | undefined, read: ReadOf<R>) {
     this.target = target;
@@ -1631,6 +1757,7 @@ export class Include<T, R> {
 
 /** A page and the nodes a reference field of its items names (`Db2.include`). */
 export class Included<T, R> {
+  /** Source page whose reference fields were resolved. */
   readonly page: Page<T>;
   /** The targets that were read, by the reference's text. */
   readonly targets: ReadonlyMap<string, R>;
@@ -1669,6 +1796,7 @@ export function watching<C>(
 
 /** A node and what is under it, read from one state (`Db2.getTree`, spec sdk-dsl.md 3.6). */
 export class Tree<T> {
+  /** Root node of the fetched subtree, including its loaded children. */
   readonly value: T;
   /** The version of the state the whole tree was read from. */
   readonly version: Version;
@@ -1681,6 +1809,7 @@ export class Tree<T> {
     this.cuts = cuts;
   }
 
+  /** `true` when the server returned the entire subtree with no truncated child listings. */
   get complete(): boolean {
     return Object.keys(this.cuts).length === 0;
   }
@@ -1692,7 +1821,9 @@ export class Tree<T> {
     const { path, index, stateAllowed } = listing.spec;
     const after = this.cuts[path];
     if (after === undefined || index !== undefined) return undefined;
-    return listing.after(cursorOf([path, "asc", stateAllowed ? this.version.toString() : "", after]));
+    return listing.after(
+      new Cursor(writeCursor(identity(listing), stateAllowed ? this.version.toString() : "", after)),
+    );
   }
 }
 
@@ -1702,6 +1833,47 @@ export interface Versioned<T> {
   version: Version;
 }
 
+/** The answer of `db.insertMany`: an outcome per row in the order given, one entry per transaction, and
+ *  `advice` when a keyed load stopped because a transaction was too large. */
+export interface InsertedMany {
+  items: ItemOutcome[];
+  transactions: InsertedPart[];
+  inserted: number;
+  allInserted: boolean;
+  advice: string | undefined;
+}
+
+/** One transaction of `db.insertMany`: the rows `first` to `last` (counted from 0), what became of them,
+ *  the version they were committed at, and the error of a part that failed. */
+export interface InsertedPart {
+  first: number;
+  last: number;
+  state: "committed" | "replayed" | "refused" | "unknown" | "not sent";
+  version?: Version;
+  error?: unknown;
+}
+
+/** How `db.insertMany` sends: `chunk` rows at most in a transaction (100, at most 1000), `concurrency`
+ *  transactions in flight (1), and the key under which the call can be repeated. */
+export interface InsertManyOptions {
+  chunk?: number;
+  concurrency?: number;
+  idempotencyKey?: string;
+}
+
+/**
+ * Typed v2 database facade over HTTP ({@link OliviaDbClient}) or the native protocol ({@link NativeClient}),
+ * working with code generated by `oliviadb codegen --api 2 --lang ts`.
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbClient } from "@olivia-db/client";
+ * import { Db2 } from "@olivia-db/client/v2";
+ * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+ * const db = new Db2(client);
+ * console.log(db);
+ * ```
+ */
 export class Db2 {
   private readonly t: V2Transport;
   private readonly db: Db;
@@ -1914,7 +2086,9 @@ export class Db2 {
     return new Included(page, targets, failed, oneState);
   }
 
+  /** Send all queued operations in `txn` as a single atomic transaction; throws {@link DecodeError} if `txn` is empty. */
   async send(txn: Txn2): Promise<Written2> {
+    txn.seal();
     if (txn[OPS].length === 0) throw new DecodeError("a transaction has no operation to send");
     const body: Record<string, unknown> = { ops: txn[OPS] };
     if (txn.idempotencyKey !== undefined) body.idempotency_key = txn.idempotencyKey;
@@ -1947,7 +2121,7 @@ export class Db2 {
    *  `in-progress`, retryable) while one is running. Ask before building a transaction from data you read.
    *  Needs a server of 0.7 or later: an older one is `NotSupportedError`. */
   async txnResult(idempotencyKey: string): Promise<Written2 | null> {
-    const v = await storedResult((body) => this.t.txn(body), idempotencyKey);
+    const v = await storedResult((body) => this.t.txn(body), this.t.features?.bind(this.t), idempotencyKey);
     return v === null ? null : new Written2(v);
   }
 
@@ -1987,7 +2161,11 @@ export class Db2 {
       t.idempotencyKey = o.idempotencyKey;
       t.txnId = o.txnId;
       try {
-        await f(t);
+        try {
+          await f(t);
+        } finally {
+          t.seal(); // the run is over, however it ended: a kept `t` takes no more
+        }
         if (t.pending > 0)
           throw new DecodeError(
             "the transaction function returned while an operation was still running (a missing `await` on `t.updateChecked(...)`?): nothing was sent",
@@ -2020,6 +2198,117 @@ export class Db2 {
     o: { idempotencyKey?: string; txnId?: string; returning?: ReadOf<T> } = {},
   ): Promise<{ written: Written2; value: T | undefined }> {
     return this.one((t) => t.insert(draft, toFields, keys, o.returning), o.idempotencyKey, o.txnId);
+  }
+
+  /**
+   * Insert many nodes, each row a draft and the keys of its node. **Not one transaction**: the rows are cut
+   * into transactions of at most `chunk`, each all or none, sent one after another; the first that fails stops
+   * the rest. With `concurrency` above 1 that many are in flight, every one is sent and the order is not kept.
+   * For all or nothing use `transaction`.
+   *
+   * With `idempotencyKey` the call can be repeated: the same key, rows and `chunk` replay what committed and
+   * run the rest; other rows or another `chunk` are a 409 `idempotency-conflict`. The rows are then also cut
+   * where the root changes, and a transaction refused as too large is not cut again (`advice`). Without it a
+   * transaction refused for its size or for writing several aggregates is sent again in smaller ones
+   * (spec sdk-dsl.md 3.9).
+   */
+  insertMany<D>(
+    rows: Iterable<readonly [D, Target<CanInsert>]>,
+    toFields: (d: D) => Record<string, unknown>,
+    o: InsertManyOptions = {},
+  ): Promise<InsertedMany> {
+    const ops = [...rows].map(([draft, keys]) => ({ op: "insert", path: nodePath(...keys), fields: toFields(draft) }));
+    return this.load(ops, o);
+  }
+
+  /** `insertMany` of nodes of one collection whose last key part the server assigns: `type` and `parents` as
+   *  for `insertAuto`. Without `idempotencyKey` a repeat after a failure stores the committed rows twice. */
+  insertManyAuto<D>(
+    drafts: Iterable<D>,
+    toFields: (d: D) => Record<string, unknown>,
+    type: { readonly tpath: string; readonly names: readonly string[] } & CanInsert,
+    parents: NodeKey[],
+    o: InsertManyOptions = {},
+  ): Promise<InsertedMany> {
+    const path = childPath(type.tpath, parents, "+");
+    return this.load(
+      [...drafts].map((d) => ({ op: "insert", path, fields: toFields(d) })),
+      o,
+    );
+  }
+
+  private async load(ops: Record<string, unknown>[], o: InsertManyOptions): Promise<InsertedMany> {
+    const size = Math.max(1, Math.min(o.chunk ?? 100, 1000));
+    const key = o.idempotencyKey;
+    if (key !== undefined && (key.length < 1 || key.length > 255))
+      throw new RangeError("idempotencyKey must be a string of 1 to 255 characters");
+    const units: [number, number][] = [];
+    if (key === undefined) for (let a = 0; a < ops.length; a += size) units.push([a, Math.min(a + size, ops.length)]);
+    else units.push(...cutKeyed(ops, size));
+    if (key !== undefined && units.length > 0 && `${key}.${units.length - 1}`.length > 255)
+      throw new RangeError(`idempotencyKey is too long for ${units.length} transactions: 255 characters at most`);
+    const paths = ops.map((op) => String(op.path));
+    const ordered = (o.concurrency ?? 1) <= 1;
+    const byRoot = { value: false };
+    const done = new Map<number, Written2>();
+    const parts: InsertedPart[] = [];
+    let stopped = false;
+    let next = 0;
+    const send = async (a: number, b: number, under?: string): Promise<void> => {
+      const body: Record<string, unknown> = { ops: ops.slice(a, b) };
+      if (under !== undefined) body.idempotency_key = under;
+      done.set(a, new Written2(await this.t.txn(body)));
+    };
+    const part = (a: number, b: number, sent: boolean, error?: unknown): InsertedPart => {
+      if (!sent) return { first: a, last: b - 1, state: "not sent" };
+      if (error !== undefined) {
+        const state = error instanceof OutcomeUnknownError ? "unknown" : "refused";
+        return { first: a, last: b - 1, state, error };
+      }
+      const w = done.get(a)!;
+      return { first: a, last: b - 1, state: w.replayed ? "replayed" : "committed", version: w.version };
+    };
+    const work = async (): Promise<void> => {
+      for (let i = next++; i < units.length; i = next++) {
+        const [a, b] = units[i];
+        if (ordered && stopped) {
+          parts.push(part(a, b, false));
+          continue;
+        }
+        let out: BatchResult[];
+        if (key === undefined) out = await sendBatch(paths, a, b, send, byRoot, ordered);
+        else {
+          try {
+            await send(a, b, `${key}.${i}`);
+            out = [{ start: a, end: b, sent: true }];
+          } catch (error) {
+            // The outcome of these rows, not of the call.
+            out = [{ start: a, end: b, sent: true, error }];
+          }
+        }
+        for (const r of out) {
+          if (r.error !== undefined) stopped = true;
+          parts.push(part(r.start, r.end, r.sent, r.error));
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.max(1, Math.min(o.concurrency ?? 1, units.length)) }, work));
+    parts.sort((x, y) => x.first - y.first);
+    const items: ItemOutcome[] = [];
+    for (const p of parts) {
+      const ok = p.state === "committed" || p.state === "replayed";
+      for (let i = p.first; i <= p.last; i++)
+        items.push({ inserted: ok, sent: p.state !== "not sent", ...(p.error !== undefined && { error: p.error }) });
+    }
+    const inserted = items.filter((i) => i.inserted).length;
+    const large = parts.find((p) => p.error instanceof OliviaDbError && p.error.status === 413);
+    const advice =
+      key === undefined || large === undefined
+        ? undefined
+        : `rows ${large.first} to ${large.last} are more than one transaction may hold; ${inserted} rows are ` +
+          "committed. Load the rows that are not with a new call, a new idempotency key and a chunk under " +
+          `${large.last + 1 - large.first}.`;
+    return { items, transactions: parts, inserted, allInserted: inserted === items.length, advice };
   }
 
   /** One insert of a node whose last key part the server assigns (`Txn2.insertAuto`). */
@@ -2075,6 +2364,7 @@ export class Db2 {
     return { written, value: h ? written.get(h) : undefined };
   }
 
+  /** Delete the node at `keys` in a single-operation transaction (`ifExists: true` ignores 404). */
   delete(
     keys: Target<CanDelete>,
     g: Guards<unknown> & { ifExists?: boolean; idempotencyKey?: string; txnId?: string } = {},

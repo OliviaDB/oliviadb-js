@@ -133,6 +133,7 @@ test("a change record decodes each side", () => {
     [c.op, c.before?.node.balance.toString(), c.after?.node.balance.toString()],
     ["replace", "1.00", "2.00"],
   );
+  assert.equal(c.outcome, "updated");
   const d = changeOf<C>({ ...v, op: "delete", after: undefined }, { Account: ["Account", ACCOUNT] });
   assert.equal(d.after, undefined);
   assert.throws(() => changeOf<C>({ ...v, type: "Card" }, { Account: ["Account", ACCOUNT] }), DecodeError);

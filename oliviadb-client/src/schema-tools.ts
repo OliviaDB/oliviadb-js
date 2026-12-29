@@ -29,7 +29,18 @@ function cli(oliviadb?: string): string {
   return oliviadb ?? process.env.OLIVIADB_CLI ?? "oliviadb";
 }
 
-/** `oliviadb schema plan` of the schema against a deployed file or store: exit code and text. */
+/**
+ * `oliviadb schema plan` of the schema against a deployed file or store: exit code and text.
+ *
+ * @example
+ * ```ts
+ * import { schema } from "@olivia-db/client/schema";
+ * import { plan } from "@olivia-db/client/schema/tools";
+ * const s = schema("app", 1, { aggregates: [] });
+ * const res = plan(s, "deployed.olv");
+ * console.log(res.code, res.text);
+ * ```
+ */
 export function plan(s: Schema, deployed: string, oliviadb?: string): { code: number; text: string } {
   const dir = mkdtempSync(join(tmpdir(), "olv-"));
   try {

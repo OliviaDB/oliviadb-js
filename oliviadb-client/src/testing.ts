@@ -3,7 +3,7 @@
  * An OliviaDB server in a Docker container for tests, with Node's own modules and the `docker`
  * command (no dependency). Import it from `@olivia-db/client/testing`.
  *
- *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", { schema: "ledger.olv" });
+ *     const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.1", { schema: "ledger.olv" });
  *     db.addKey("teller");
  *     db.addKey("support", { attrs: { branch: "B1" } });
  *     await db.start();
@@ -203,6 +203,7 @@ async function freePort(from = 20000, to = 30000, not = 0): Promise<number> {
   throw new Error(`no free port in ${from}-${to - 1}`);
 }
 
+/** Configuration options for {@link OliviaDbContainer}. */
 export interface ContainerOptions {
   /** The schema (`.olv` file) the server enforces. */
   schema?: string;
@@ -230,7 +231,27 @@ function checkName(name: string): void {
     throw new Error(`a container name is letters, digits, _ . - and starts with a letter or digit: ${name}`);
 }
 
+/**
+ * Docker-backed OliviaDB server for integration tests, providing pre-trusted HTTP and native clients,
+ * multi-tenant JWT sessions, schema restarts, and CLI execution.
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbContainer } from "@olivia-db/client/testing";
+ *
+ * const box = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.1", { ephemeral: true });
+ * box.addKey("app", { attrs: { branch: "B1" } });
+ * await box.start();
+ * try {
+ *   const http = box.http("app");
+ *   console.log(box.httpUrl, Boolean(http));
+ * } finally {
+ *   await box.stop();
+ * }
+ * ```
+ */
 export class OliviaDbContainer {
+  /** Default tenant identifier configured for keys in this container (default `"test"`). */
   readonly tenant: string;
   private schema: string | undefined;
   private readonly keys: KeyEntry[] = [];
@@ -248,6 +269,7 @@ export class OliviaDbContainer {
   private range: { from: number; to: number } | undefined;
   private containerName: string | undefined;
 
+  /** Docker image name and tag launched by this container. */
   readonly image: string;
 
   constructor(image: string, options: ContainerOptions = {}) {
@@ -278,7 +300,13 @@ export class OliviaDbContainer {
   /** A random key for a principal; returns it. Keys are configuration: add them before `start()`. */
   addKey(
     principal: string,
-    o: { attrs?: Record<string, string>; tenant?: string; scopes?: string[]; profiles?: string[] } = {},
+    o: {
+      attrs?: Record<string, string>;
+      tenant?: string;
+      scopes?: string[];
+      /** @deprecated since 0.6.0: use `scopes`. */
+      profiles?: string[];
+    } = {},
   ): string {
     if (this.id !== undefined) throw new Error("addKey: the container is started; keys are configuration");
     const tenant = o.tenant ?? this.tenant;
@@ -296,6 +324,7 @@ export class OliviaDbContainer {
     return secret;
   }
 
+  /** Return the generated API key secret for `principal`. Throws `Error` if unknown. */
   key(principal: string): string {
     const k = this.keys.find((e) => e.principal === principal);
     if (k === undefined) throw new Error(`no key for principal ${principal}`);
@@ -395,6 +424,7 @@ export class OliviaDbContainer {
     }
   }
 
+  /** Create and start the container, wait until `/readyz` returns 200, and copy out the TLS CA certificate. */
   async start(): Promise<this> {
     if (this.keys.length === 0) throw new Error("OliviaDbContainer: give at least one key with addKey");
     reapDeadContainers();
@@ -475,6 +505,7 @@ export class OliviaDbContainer {
     return this;
   }
 
+  /** Remove the container, its anonymous volumes, and the temporary certificate directory. Safe to call twice. */
   stop(): void {
     if (this.id !== undefined) {
       activeContainers.delete(this.id);
@@ -498,18 +529,22 @@ export class OliviaDbContainer {
     return join(this.dir, "ca.pem");
   }
 
+  /** Base HTTPS URL of the container's network API (`https://localhost:<port>`). */
   get httpUrl(): string {
     return `https://localhost:${this.httpPort}`;
   }
 
+  /** Host TCP port mapped to the container's native TLS listener. */
   get nativePort(): number {
     return this.nativePort_;
   }
 
+  /** Create an {@link OliviaDbClient} authenticated as `principal` and trusting the container's certificate. */
   http(principal: string, options: Partial<ClientOptions> = {}): OliviaDbClient {
     return new OliviaDbClient({ baseUrl: this.httpUrl, apiKey: this.key(principal), caFile: this.caFile, ...options });
   }
 
+  /** Open a TLS {@link NativeClient} authenticated as `principal`. */
   connect(principal: string): Promise<NativeClient> {
     return NativeClient.connectTls("localhost", this.nativePort_, "token", this.key(principal), {
       caFile: this.caFile,
@@ -563,6 +598,7 @@ export class OliviaDbContainer {
     return docker(["exec", this.id, "oliviadb", ...args], false);
   }
 
+  /** Return the last 50 lines of container stdout and stderr, or `""` when not started. */
   logs(): string {
     if (this.id === undefined) return "";
     const r = docker(["logs", "--tail", "50", this.id], false);
@@ -573,8 +609,11 @@ export class OliviaDbContainer {
 /** A tenant of its own, authenticated by a bearer JWT of the container's test issuer. */
 export class TenantSession {
   private readonly container: OliviaDbContainer;
+  /** Isolated tenant identifier issued for this session. */
   readonly tenant: string;
+  /** Principal name encoded in the session's bearer JWT. */
   readonly principal: string;
+  /** Signed ES256 bearer JWT accepted by the container's test JWKS. */
   readonly token: string;
 
   constructor(container: OliviaDbContainer, tenant: string, principal: string, token: string) {
@@ -584,6 +623,7 @@ export class TenantSession {
     this.token = token;
   }
 
+  /** Create an {@link OliviaDbClient} authenticated with this tenant session's bearer JWT. */
   http(options: Partial<ClientOptions> = {}): OliviaDbClient {
     return new OliviaDbClient({
       baseUrl: this.container.httpUrl,
@@ -593,6 +633,7 @@ export class TenantSession {
     });
   }
 
+  /** Open a TLS {@link NativeClient} authenticated with this tenant session's bearer JWT. */
   connect(): Promise<NativeClient> {
     return NativeClient.connectTls("localhost", this.container.nativePort, "bearer", this.token, {
       caFile: this.container.caFile,
@@ -610,6 +651,7 @@ export class TenantSession {
   }
 }
 
+/** Configuration options for {@link OliviaDbServer}. */
 export interface ServerOptions {
   /** The `oliviadb-server` file (default: the environment variable `OLIVIADB_SERVER_BIN`). */
   binary?: string;
@@ -624,7 +666,7 @@ export interface ServerOptions {
   principal?: string;
   /** The scopes of the key: `read`, `write`, `admin` (default `read`, `write`). */
   scopes?: string[];
-  /** Deprecated name of `scopes` (0.5 and older servers); `scopes` wins when both are given. */
+  /** @deprecated since 0.6.0: use `scopes`; `scopes` wins when both are given. */
   profiles?: string[];
   /** How long `start()` waits for both ports, in milliseconds (default 20000). */
   readyTimeoutMs?: number;
@@ -663,10 +705,20 @@ export function serverConfig(
  * It has the connection side of `OliviaDbContainer` (`http()`, `connect()`, `caFile`, `httpUrl`, `nativePort`,
  * `key`) for one tenant (`test`) and one principal. `openssl` on the path makes the test certificate.
  *
- *     const srv = await OliviaDbServer.start({ name: "ledger-it-1", portRange: { from: 21100, to: 21200 }, schema: "bank.olv" });
- *     try { const http = srv.http(); } finally { await srv.stop(); }
+ * @example
+ * ```ts
+ * import { OliviaDbServer } from "@olivia-db/client/testing";
+ * const srv = await OliviaDbServer.start({ name: "ledger-it-1", schema: "bank.olv" });
+ * try {
+ *   const http = srv.http();
+ *   console.log(srv.httpUrl, Boolean(http));
+ * } finally {
+ *   await srv.stop();
+ * }
+ * ```
  */
 export class OliviaDbServer {
+  /** Generated API key secret for the test principal. */
   readonly key: string;
   private proc: ChildProcess;
   private dir: string;
@@ -681,7 +733,27 @@ export class OliviaDbServer {
     this.key = key;
   }
 
+  /** Generate a self-signed TLS certificate, spawn the ephemeral server binary, and wait until both ports listen. */
   static async start(options: ServerOptions = {}): Promise<OliviaDbServer> {
+    const range = options.portRange;
+    // A port can be taken between its choice here and the server's bind: then other ports, three
+    // times in all. A range of two ports leaves no other choice.
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await OliviaDbServer.launch(options);
+      } catch (e) {
+        if (!(e instanceof Error) || !e.message.includes("Address already in use")) throw e;
+        if (range !== undefined && range.to - range.from === 1)
+          throw new Error(
+            `OliviaDbServer: a port of the range ${range.from}-${range.to} you gave is in use: ${e.message}`,
+            { cause: e },
+          );
+        if (attempt === 3) throw e;
+      }
+    }
+  }
+
+  private static async launch(options: ServerOptions): Promise<OliviaDbServer> {
     const range = options.portRange;
     if (
       range !== undefined &&
@@ -765,7 +837,9 @@ export class OliviaDbServer {
         if (spawnError !== undefined) throw new Error(`OliviaDbServer: ${spawnError.message}`);
         if (proc.exitCode !== null)
           throw new Error(`OliviaDbServer: the server ended with ${proc.exitCode}:\n${logText()}`);
-        if ((await portOpen(http)) && (await portOpen(native))) {
+        // The server's own line too: an open port may be another process's, ours not yet ended.
+        const listening = logText().includes(`listening on 127.0.0.1:${http} `);
+        if (listening && (await portOpen(http)) && (await portOpen(native))) {
           if (!logText().includes("EPHEMERAL mode"))
             throw new Error(
               `OliviaDbServer: the server did not start in its ephemeral mode (it needs OliviaDB 0.6.0 or newer):\n${logText()}`,
@@ -784,10 +858,12 @@ export class OliviaDbServer {
     }
   }
 
+  /** Base HTTPS URL of the server's network API (`https://localhost:<port>`). */
   get httpUrl(): string {
     return `https://localhost:${this.httpPort}`;
   }
 
+  /** TCP port of the server's native TLS listener. */
   get nativePort(): number {
     return this.nativePort_;
   }
@@ -797,10 +873,12 @@ export class OliviaDbServer {
     return join(this.dir, "server.pem");
   }
 
+  /** Create an {@link OliviaDbClient} connected to this server and trusting its certificate. */
   http(options: Partial<ClientOptions> = {}): OliviaDbClient {
     return new OliviaDbClient({ baseUrl: this.httpUrl, apiKey: this.key, caFile: this.caFile, ...options });
   }
 
+  /** Open a TLS {@link NativeClient} connected to this server. */
   connect(): Promise<NativeClient> {
     return NativeClient.connectTls("localhost", this.nativePort_, "token", this.key, { caFile: this.caFile });
   }

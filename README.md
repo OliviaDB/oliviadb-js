@@ -28,7 +28,7 @@ to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
 A server from the core image, its generated API key and certificate, and the client from npm:
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.7.0
+docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.7.1
 until curl -fsk https://localhost:8443/readyz; do sleep 1; done
 docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
 export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
@@ -85,45 +85,52 @@ Do not pool clients: fetch keeps its connections, and one native connection carr
 requests at once. `oliviadb-client/test/concurrency.test.ts` runs transactions and reads on one
 client of each kind with many requests in flight and checks that each answer is its own.
 
+## Your classes as the model
+
+Read and write objects of your own classes, with no generated code. Guides: [ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/typescript/start/), and Next.js, NestJS, Express and Fastify, on [the model's pages](https://docs.olivia-db.com/latest/sdk2/).
+
 ## Typed models and queries
 
-`@olivia-db/client/dsl` is the runtime of the code `oliviadb codegen --lang ts` generates from a
-schema (the specification's `sdk-dsl.md`): the schema's types as interfaces, paths built from
-keys, and operations that take them, over HTTP or the native protocol. An operation the
-profile does not grant does not type-check.
+`oliviadb codegen --lang ts --api 2` writes one module from a schema and a profile: a read type, a
+draft, a patch, a condition and a key for each node type, used with `Db2` of
+`@olivia-db/client/v2` over HTTP or the native protocol. An operation the profile does not grant
+does not type-check.
 
 ```ts
 import { OliviaDbClient } from "@olivia-db/client";
-import { Customer, Db, Decimal, Index } from "./bank.ts"; // oliviadb codegen bank.olv --lang ts --out .
-const db = new Db(new OliviaDbClient({ baseUrl, apiKey })); // or a NativeClient
-const c = await db.get(Customer.key("42"), { tree: true });
-await db.txn((t) => {
-  t.update(Customer.key("42").account("1001"), { add: { balance: Decimal.parse("-10.00") } });
-  t.update(Customer.key("42").account("1002"), { add: { balance: Decimal.parse("10.00") } });
+import { Db2 } from "@olivia-db/client/v2";
+// oliviadb codegen bank.olv --lang ts --profile app --api 2 --out .
+import { AccountKey, AccountPatch, CustomerKey, CustomerSubtree, Decimal, findAccountByNumber } from "./bank_app_v2.ts";
+
+const db = new Db2(new OliviaDbClient({ baseUrl, apiKey })); // or a NativeClient
+const customer = CustomerKey.at({ id: "42" });
+const tree = (await db.getTree(CustomerSubtree, [customer])).value; // the customer and everything under it
+await db.runTxn((t) => {
+  t.update({ addBalance: Decimal.parse("-10.00") }, AccountPatch, [customer, AccountKey.at({ number: "1001" })]);
+  t.update({ addBalance: Decimal.parse("10.00") }, AccountPatch, [customer, AccountKey.at({ number: "1002" })]);
 });
-const owner = await db.lookup(Index.cardByPan("5500000000000004")); // Customer | undefined
+const hits = (await db.find(findAccountByNumber("1001"))).hits; // hits[0].root is the Customer
 ```
 
-Several nodes of different types in one snapshot: `const b = await db.getMany([Customer.key("42"), Posting.key("7", 1n)] as const)`
-types `b.items[0].node` as `Customer | undefined` and `b.items[1].node` as `Posting | undefined`. A comparison in `where` or `check` needs
-at least one of `eq ne gt ge lt le`; a reference or a flag takes `eq`/`ne` only (both are compile errors otherwise,
-`oliviadb-client/test/types-361.test.ts`).
+A listing is a value: `db.list(listing)` reads a page, `db.all(listing)` every item; a page's `cursor`
+goes to `.after(..)`, `.descending()` reads in reverse key order and `.from(..)` starts at a key.
+`db.count`, `db.sum` and `db.groupBy` total a listing in one read.
 
-### Transactions and addresses: what to know
+### Transactions and conditions: what to know
 
-- `db.txn(f)` runs `f` again on a 412, so `f` **may run several times** (`t.attempt` is the number
-  of the run, from 1; `db.txn(f, { retries: 1 })` sets how often, default `TXN_RETRIES`, 3): do not
-  send mail, write files or count metrics inside it, do those after `txn` returns. `t.get` is a
-  plain read of the newest version, not part of the transaction; `t.unchangedSince(path, version)`
-  or `t.updateChecked` make the commit depend on it.
-- A typed path (`NodePath`, `CollPath`) must name its type: `Path.fromText(text)` of another type
-  or level (a path taken from a request body) is refused with `RequestRefusedError`.
-- A write (update, delete) cannot address an ordered child by position (`{ at: n }`): read the
-  child and use its ordinal (`{ ord }`).
+- `db.runTxn(f)` runs `f` again on a 412 for a version `f` read with `t.read`, so `f` **may run
+  several times** (`t.attempt` is the number of the run, from 1; `db.runTxn(f, { retries: 1 })`
+  sets how often, default 3): do not send mail, write files or count metrics inside it, do those
+  after `runTxn` returns. `db.transaction(f)` runs `f` once. `t.read` makes the commit depend on the
+  node; `t.peek` is a plain read.
+- Conditions stated in the write: `update` takes `where`, `after`, `ifVersion` and `returning`, for
+  example `db.update(patch, AccountPatch, keys, { after: [{ name: "funds", cond:
+  AccountCond.toCond({ balance: { ge: Decimal.parse("0.00") } }) }] })`. A refusal is a
+  `ConditionFailedError` with the condition's name.
 
-A change stream waits for the server's acknowledgement: `NativeClient.changesStarted` and `OliviaDbClient.changeStream` resolve after it, and the typed `Db.watchStarted(paths)` (either protocol) has `start` and `startConfirmed`. Over the native protocol against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false); the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
+A change stream waits for the server's acknowledgement: `NativeClient.changesStarted` and `OliviaDbClient.changeStream` resolve after it, and the stream of the typed `db.changes(..)` (either protocol) has `start` and `startConfirmed`. Over the native protocol against a server older than 0.6.0 the start is unconfirmed (no position, `start_confirmed` false); the [typed clients page](https://docs.olivia-db.com/latest/typed-clients/) has the same for the four clients.
 
-`db.list`, `listAll` and `pages` take `cursor`, `from` (inclusive start key) and `order: "desc"`. A certificate the client does not trust is an `UnavailableError` (the request did not reach the server, not retryable), not `OutcomeUnknownError`. `Ref.codecOf<T>()` of `@olivia-db/client/v2` is the reference codec typed to its target.
+A certificate the client does not trust is an `UnavailableError` (the request did not reach the server, not retryable), not `OutcomeUnknownError`. `Ref.codecOf<T>()` of `@olivia-db/client/v2` is the reference codec typed to its target.
 
 ## What is here
 
@@ -152,13 +159,13 @@ container (the `docker` command, no other package), a client of each protocol pe
 import { OliviaDbContainer } from "@olivia-db/client/testing";
 
 // 1. A container: data survives restartWith(...), for tests of a schema's evolution.
-const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", { schema: "ledger.olv" });
+const db = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.1", { schema: "ledger.olv" });
 db.addKey("teller");
 await db.start();
 
-// 2. An ephemeral container (server 0.5.0 or newer): the store is a temporary directory, no syncs,
+// 2. An ephemeral container (server 0.6.0 or newer): the store is a temporary directory, no syncs,
 //    thrown away when the server ends. restartWith is refused.
-const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.0", { schema: "ledger.olv", ephemeral: true });
+const fast = new OliviaDbContainer("ghcr.io/oliviadb/oliviadb:0.7.1", { schema: "ledger.olv", ephemeral: true });
 ```
 
 Host ports are random (20000-29999) and the Docker container has no name unless you give them: `ports: { http: 21100,

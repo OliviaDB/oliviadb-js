@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Worker } from "node:worker_threads";
-import { LibraryError } from "./errors.ts";
+import type { Worker } from "node:worker_threads";
+import { LibraryError, libraryError } from "./errors.ts";
+import { startWorker } from "./start-worker.ts";
 import type { Method, Reply } from "./worker.ts";
 
 const WORKER = new URL(import.meta.url.endsWith(".ts") ? "./worker.ts" : "./worker.js", import.meta.url);
@@ -15,7 +16,7 @@ export class Thread {
 
   private constructor(file: string) {
     this.#file = file;
-    this.#worker = new Worker(WORKER, { workerData: { file } });
+    this.#worker = startWorker(WORKER, { file });
     this.#worker.on("message", (r: Reply) => {
       this.#waiting.shift()?.resolve(r);
       if (this.#waiting.length === 0) this.#worker.unref();
@@ -49,7 +50,7 @@ export class Thread {
       this.#worker.ref();
       this.#worker.postMessage({ method, args });
     });
-    if (!reply.ok) throw new LibraryError(reply.message);
+    if (!reply.ok) throw libraryError(reply.message);
     return reply;
   }
 }

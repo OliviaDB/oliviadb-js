@@ -131,3 +131,12 @@ test("find asks a type by a field through its index", { skip }, async () => {
     (e: unknown) => e instanceof OliviaDbError && e.status === 422,
   );
 });
+
+test("state_delete of one visibility", { skip }, async () => {
+  const c = new OliviaDbClient({ baseUrl: url!, apiKey: process.env.OLIVIADB_API_KEY });
+  const namespace = ["ts-visibility", String(process.pid), String(Date.now())];
+  await c.statePut({ namespace, key: "k", value: { of: "me" }, visibility: "private" });
+  await c.statePut({ namespace, key: "k", value: { of: "all" }, visibility: "tenant" });
+  assert.equal(await c.stateDelete(namespace, "k", false, "tenant"), 1);
+  assert.deepEqual((await c.stateGet(namespace, "k"))?.value, { of: "me" });
+});

@@ -1,143 +1,193 @@
 // SPDX-License-Identifier: Apache-2.0
-// OliviaDB/oliviadb#117: `insertMany` sends chunks of inserts, one transaction (`POST /v1/txn`)
-// each, and tells the outcome of every node.
-import { test } from "node:test";
+// `Db2.insertMany` (spec sdk-dsl.md 3.9): how the rows are cut, and a repeat under an idempotency key after the
+// connection is lost behind each transaction in turn: every row is stored once.
 import assert from "node:assert/strict";
-import { OliviaDbClient } from "../src/index.ts";
-import { Db, Path, V, type CanInsert } from "../src/dsl.ts";
-import { noTxnIds } from "./no-txn-ids.ts";
+import { createServer, request, type Server as HttpServer } from "node:http";
+import { after, before, test } from "node:test";
 
-const shelf = {
-  type: "Shelf",
-  layout: "sha256:00",
-  numbered: [],
-  key: { id: { name: "id", conv: V.str, required: true } },
-  twin: false,
-  fields: { count: { name: "count", conv: V.int, required: true } },
-  writable: ["count"],
-  children: {},
-  decl: { count: { name: "count", conv: V.int, required: true } },
-} as never;
+import { LOAD_BYTES, cutKeyed } from "../src/batching.ts";
+import { IdempotencyConflictError, OliviaDbClient } from "../src/index.ts";
+import { Db2, type CanInsert, type InsertedMany, type NodeKey } from "../src/v2.ts";
+import { ModelServer, skip } from "./model-server.ts";
 
-function fixture(failFirstPath?: string, scopeAggregate = false) {
-  const sent: { ops: { path: string }[] }[] = [];
-  let live = 0;
-  let peak = 0;
-  const fetch: typeof globalThis.fetch = async (_url, init) => {
-    const body = JSON.parse(init?.body as string) as { ops: { path: string }[] };
-    sent.push(body);
-    live++;
-    peak = Math.max(peak, live);
-    await new Promise((r) => setTimeout(r, 30));
-    live--;
-    if (scopeAggregate && new Set(body.ops.map((o) => o.path.split("/").slice(0, 2).join("/"))).size > 1) {
-      return new Response(JSON.stringify({ type: "forbidden", title: "forbidden", status: 403, retryable: false }), {
-        status: 403,
-        headers: { "content-type": "application/problem+json" },
-      });
-    }
-    if (body.ops[0].path === failFirstPath) {
-      return new Response(JSON.stringify({ type: "conflict", title: "exists", status: 409, retryable: false }), {
-        status: 409,
-        headers: { "content-type": "application/problem+json" },
-      });
-    }
-    return new Response(JSON.stringify({ results: body.ops.map(() => ({ op: "insert" })), version: 5 }), {
-      status: 200,
-      headers: { "content-type": "application/json" },
-    });
-  };
-  const db = new Db(
-    new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch: noTxnIds(fetch), retries: 0 }),
-  );
-  return { db, sent, peak: () => peak };
+const SCHEMA = `schema load version 1
+
+aggregate Customer {
+  key id: string(8)
+  1 name: string(40)
+
+  child Account [no: string(8)] unique {
+    1 balance: int64
+  }
+  child Entry [seq: uint64 auto per_parent] unique {
+    1 balance: int64
+  }
 }
 
-// The children of one record: one transaction may hold them (the default `txn scope aggregate`).
-const coll = { type: shelf, path: Path.root("Shelf").key("s1").child("Item") } as unknown as CanInsert<
-  unknown,
-  { id: string; count: number }
->;
-const roots = { type: shelf, path: Path.root("Shelf") } as unknown as CanInsert<unknown, { id: string; count: number }>;
-const items = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `k${i}`, count: i }));
+profile app for service "app" {
+  idempotency keep 1h
+  get Customer/{id}/**
+  insert Customer
+  insert Customer/{id}/Account
+  insert Customer/{id}/Entry
+}
+`;
 
-test("insertMany: one transaction per chunk, an outcome for every node", async () => {
-  const { db, sent } = fixture();
-  const r = await db.insertMany(coll, items(25), { chunk: 10 });
-  assert.deepEqual(
-    sent.map((t) => t.ops.length),
-    [10, 10, 5],
-  );
-  assert.deepEqual(sent[0].ops[3], { op: "insert", path: "Shelf/s1/Item/k3", fields: { count: 3 } });
-  assert.equal(r.allInserted, true);
-  assert.equal(r.inserted, 25);
-});
+const key = (tpath: string, wire: Record<string, unknown>) =>
+  ({ tpath, wire, names: Object.keys(wire) }) as unknown as NodeKey & CanInsert;
+const customer = (id: string) => key("Customer", { id });
+const account = (no: string) => key("Customer/Account", { no });
+const ENTRY = { tpath: "Customer/Entry", names: ["seq"] } as unknown as { tpath: string; names: string[] } & CanInsert;
+const fields = (d: { balance: number }) => ({ balance: d.balance });
 
-// OliviaDB/oliviadb#269: the default `txn scope aggregate` refuses a transaction of two aggregate
-// records (403, nothing applied): root inserts in chunks of 100 were all refused.
-test("insertMany under txn scope aggregate: a chunk of several roots is sent by root", async () => {
-  const { db, sent } = fixture(undefined, true);
-  const r = await db.insertMany(roots, items(5), { chunk: 100 });
-  assert.deepEqual(
-    sent.map((t) => t.ops.map((o) => o.path)),
-    [[0, 1, 2, 3, 4].map((i) => `Shelf/k${i}`), ...[0, 1, 2, 3, 4].map((i) => [`Shelf/k${i}`])],
-  );
-  assert.equal(r.allInserted, true);
-  assert.equal(r.inserted, 5);
-  // The later chunks of the same call are cut by root at once.
-  const again = fixture(undefined, true);
-  const r2 = await again.db.insertMany(roots, items(6), { chunk: 2 });
-  assert.deepEqual(
-    again.sent.map((t) => t.ops.length),
-    [2, 1, 1, 1, 1, 1, 1],
-  );
-  assert.equal(r2.inserted, 6);
-});
-
-// OliviaDB/oliviadb#1122: the server limits a request body to 1 MiB (413 `body-too-large`,
-// nothing applied). 20 nodes of 90 KB are 1.8 MB: halved, all are stored.
-test("insertMany: a chunk above the request size limit is halved", async () => {
-  const sent: number[] = [];
-  const fetch: typeof globalThis.fetch = async (_url, init) => {
-    const n = (JSON.parse(init?.body as string) as { ops: unknown[] }).ops.length;
-    sent.push(n);
-    const large = n * 90_000 > 1 << 20;
-    const body = large
-      ? { type: "https://olivia-db.com/problems/body-too-large", title: "too large", status: 413, retryable: false }
-      : { results: Array.from({ length: n }, () => ({ op: "insert" })), version: 1 };
-    return new Response(JSON.stringify(body), {
-      status: large ? 413 : 200,
-      headers: { "content-type": large ? "application/problem+json" : "application/json" },
+/** A proxy that loses the answer of the `at`-th transaction, which the server has done, and every request after. */
+async function cut(url: string, at: number): Promise<{ url: string; proxy: HttpServer }> {
+  let seen = 0;
+  let dead = false;
+  const proxy = createServer((req, res) => {
+    const body: Buffer[] = [];
+    req.on("data", (d: Buffer) => body.push(d));
+    req.on("end", () => {
+      if (dead) return void req.socket.destroy();
+      const up = request(url + req.url, { method: req.method, headers: req.headers }, (answer) => {
+        const data: Buffer[] = [];
+        answer.on("data", (d: Buffer) => data.push(d));
+        answer.on("end", () => {
+          if (req.url === "/v1/txn" && ++seen === at) {
+            dead = true;
+            return void req.socket.destroy();
+          }
+          res.writeHead(answer.statusCode!, { "content-type": answer.headers["content-type"] ?? "" });
+          res.end(Buffer.concat(data));
+        });
+      });
+      up.end(Buffer.concat(body));
     });
-  };
-  const db = new Db(
-    new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch: noTxnIds(fetch), retries: 0 }),
+  });
+  await new Promise<void>((r) => proxy.listen(0, "127.0.0.1", r));
+  const { port } = proxy.address() as { port: number };
+  return { url: `http://127.0.0.1:${port}`, proxy };
+}
+
+// No waiting for a server that is gone: the cut is for good.
+const db = (url: string) => new Db2(new OliviaDbClient({ baseUrl: url, apiKey: "k-rw", retries: 0, retryForMs: 0 }));
+
+test("the rows are cut by root, rows and bytes", () => {
+  const ops = (paths: string[], size = 1) =>
+    paths.map((path) => ({ op: "insert", path, fields: { v: "x".repeat(size) } }));
+  assert.deepEqual(cutKeyed(ops(["C/1/A/1", "C/1/A/2", "C/1/A/3", "C/2/A/1"]), 2), [
+    [0, 2],
+    [2, 3],
+    [3, 4],
+  ]);
+  // A root the server names is a record of its own.
+  assert.deepEqual(cutKeyed(ops(["C/+", "C/+"]), 10), [
+    [0, 1],
+    [1, 2],
+  ]);
+  assert.equal(cutKeyed(ops(["C/1/A/1", "C/1/A/2", "C/1/A/3"], LOAD_BYTES / 2), 10).length, 3);
+  assert.deepEqual(cutKeyed(ops(["C/1/A/1"], 2 * LOAD_BYTES), 10), [[0, 1]]);
+});
+
+let server: ModelServer;
+before(async () => {
+  if (!skip) server = await ModelServer.start(SCHEMA);
+});
+after(async () => server?.close());
+
+async function stored(root: string, child: string): Promise<number> {
+  const r = await fetch(`${server.url}/v1/aggregates/Customer/${root}?fetch=${child}`, {
+    headers: { authorization: "Bearer k-rw" },
+  });
+  const node = (await r.json()) as { children?: Record<string, unknown[]> };
+  return node.children?.[child]?.length ?? 0;
+}
+
+const roots = async (...ids: string[]) => {
+  for (const id of ids) await db(server.url).insert({ name: "n" }, (d) => d, [customer(id)]);
+};
+
+test("a repeat stores every row once", { skip, timeout: 120_000 }, async () => {
+  for (const child of ["Account", "Entry"]) {
+    for (let at = 1; at <= 6; at++) {
+      const ids = [0, 1, 2].map((r) => `${child[0]}${at}-${r}`);
+      await roots(...ids);
+      const drafts = [0, 1, 2, 3, 4].map((balance) => ({ balance }));
+      const load = async (d: Db2): Promise<InsertedMany[]> => {
+        const name = `${child}${at}`;
+        if (child === "Entry") {
+          const out: InsertedMany[] = [];
+          for (const id of ids)
+            out.push(
+              await d.insertManyAuto(drafts, fields, ENTRY, [customer(id)], {
+                chunk: 3,
+                idempotencyKey: `${name}-${id}`,
+              }),
+            );
+          return out;
+        }
+        const rows = ids.flatMap((id) => drafts.map((x, n) => [x, [customer(id), account(`a${n}`)]] as const));
+        return [await d.insertMany(rows, fields, { chunk: 3, idempotencyKey: name })];
+      };
+      const { url, proxy } = await cut(server.url, at);
+      const first = (await load(db(url))).flatMap((r) => r.transactions.map((p) => p.state));
+      proxy.closeAllConnections();
+      proxy.close();
+      assert.ok(first.includes("unknown"), first.join());
+      const again = await load(db(server.url));
+      assert.ok(
+        again.every((r) => r.allInserted),
+        `${child} ${at}`,
+      );
+      const states = again.flatMap((r) => r.transactions.map((p) => p.state));
+      assert.deepEqual(states.slice(0, at), Array(at).fill("replayed"), `${child} ${at}`);
+      assert.ok(!states.includes("refused"));
+      for (const id of ids) assert.equal(await stored(id, child), 5);
+    }
+  }
+});
+
+test("other rows under the key are a conflict; without a key the rows are split", { skip }, async () => {
+  await roots("O1", "S1", "S2");
+  const rows = [0, 1, 2, 3].map((n) => [{ balance: n }, [customer("O1"), account(`a${n}`)]] as const);
+  const d = db(server.url);
+  assert.ok((await d.insertMany(rows, fields, { chunk: 2, idempotencyKey: "other" })).allInserted);
+  const more = rows.map(([x, keys]) => [{ balance: x.balance + 1 }, keys] as const);
+  for (const [changed, chunk] of [
+    [more, 2],
+    [rows, 3],
+  ] as const) {
+    const answer = await d.insertMany(changed, fields, { chunk, idempotencyKey: "other" });
+    assert.equal(answer.transactions[0].state, "refused");
+    assert.ok(answer.transactions[0].error instanceof IdempotencyConflictError);
+    assert.equal(answer.inserted, 0);
+  }
+  assert.equal(await stored("O1", "Account"), 4);
+  const two = await d.insertMany(
+    ["S1", "S2"].map((id) => [{ balance: 1 }, [customer(id), account("a")]] as const),
+    fields,
   );
-  const r = await db.insertMany(coll, items(20), { chunk: 100 });
-  assert.deepEqual(sent, [20, 10, 10]);
-  assert.equal(r.inserted, 20);
+  assert.deepEqual(
+    two.transactions.map((p) => [p.first, p.last, p.state]),
+    [
+      [0, 0, "committed"],
+      [1, 1, "committed"],
+    ],
+  );
+  await assert.rejects(d.insertMany([rows[0]], fields, { idempotencyKey: "k".repeat(254) }), RangeError);
 });
 
-test("insertMany in order: the first failed chunk stops the rest", async () => {
-  const { db, sent } = fixture("Shelf/s1/Item/k10");
-  const r = await db.insertMany(coll, items(25), { chunk: 10 });
-  assert.equal(sent.length, 2);
-  assert.equal(r.inserted, 10);
-  assert.equal(r.items[10].sent, true);
-  assert.ok(r.items[10].error instanceof Error);
-  assert.equal(r.items[20].sent, false);
-});
-
-test("insertMany with concurrency: chunks overlap and every one is attempted", async () => {
-  const { db, sent, peak } = fixture("Shelf/s1/Item/k10");
-  const r = await db.insertMany(coll, items(40), { chunk: 10, concurrency: 4 });
-  assert.equal(sent.length, 4);
-  assert.equal(r.inserted, 30);
-  assert.ok(peak() > 1);
-});
-
-test("insertMany of nothing sends nothing", async () => {
-  const { db, sent } = fixture();
-  assert.deepEqual((await db.insertMany(coll, [])).items, []);
-  assert.equal(sent.length, 0);
+test("a transaction too large stops a keyed load and says how to go on", { skip }, async () => {
+  const small = await ModelServer.start(SCHEMA, "app", { txn_limits: { max_bytes: 4000 } });
+  try {
+    const d = db(small.url);
+    await d.insert({ name: "n" }, (x) => x, [customer("B1")]);
+    const rows = Array.from({ length: 400 }, (_, n) => [{ balance: n }, [customer("B1"), account(`a${n}`)]] as const);
+    const answer = await d.insertMany(rows, fields, { chunk: 1000, idempotencyKey: "big" });
+    assert.deepEqual([answer.inserted, answer.transactions.map((p) => p.state)], [0, ["refused"]]);
+    assert.match(answer.advice ?? "", /0 rows are committed.*a chunk under 400/);
+    assert.ok((await d.insertMany(rows, fields, { chunk: 1000 })).allInserted);
+  } finally {
+    await small.close();
+  }
 });

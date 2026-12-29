@@ -7,11 +7,17 @@ import type {
   INodeProperties,
 } from "n8n-workflow";
 
+/** n8n credential type storing the OliviaDB server URL and API key for workflow nodes. */
 export class OliviaDbApi implements ICredentialType {
+  /** Internal credential identifier expected by n8n. */
   name = "oliviaDbApi";
+  /** Human-readable credential name shown in the n8n editor. */
   displayName = "OliviaDB API";
+  /** Icon asset for the n8n editor. */
   icon: Icon = "file:oliviadb.svg";
+  /** Link to the OliviaDB adapter documentation. */
   documentationUrl = "https://docs.olivia-db.com/latest/framework-adapters/";
+  /** Credential input fields displayed by n8n (`url` and `apiKey`). */
   properties: INodeProperties[] = [
     {
       displayName: "Server URL",
@@ -32,10 +38,12 @@ export class OliviaDbApi implements ICredentialType {
       required: true,
     },
   ];
+  /** Header authentication definition injecting the API key as a Bearer token. */
   authenticate: IAuthenticateGeneric = {
     type: "generic",
     properties: { headers: { Authorization: "=Bearer {{$credentials.apiKey}}" } },
   };
+  /** Connectivity test request sent by n8n when validating credentials. */
   test: ICredentialTestRequest = {
     request: {
       baseURL: "={{$credentials.url}}",

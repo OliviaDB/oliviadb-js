@@ -85,3 +85,34 @@ export async function sendBatch(
   }
   return out;
 }
+
+/** The most bytes of operations one transaction of a keyed `insertMany` holds (spec sdk-dsl.md 3.9). */
+export const LOAD_BYTES = 1048576;
+
+const UTF8 = new TextEncoder();
+
+/**
+ * The transactions of a keyed load, cut by what the client knows before it sends: another root, more than
+ * `chunk` rows, more than `LOAD_BYTES` of compact JSON. A repeat cuts at the same places.
+ */
+export function cutKeyed(ops: readonly Record<string, unknown>[], chunk: number): [number, number][] {
+  const out: [number, number][] = [];
+  let start = 0;
+  let size = 0;
+  let root = "";
+  for (const [i, op] of ops.entries()) {
+    const path = String(op.path);
+    // A root whose key the server assigns is a record of its own.
+    const here = path.split("/")[1] === "+" ? `+${i}` : rootOf(path);
+    const n = UTF8.encode(JSON.stringify(op, (_k, v: unknown) => (typeof v === "bigint" ? v.toString() : v))).length;
+    if (i > start && (here !== root || i - start >= chunk || size + n > LOAD_BYTES)) {
+      out.push([start, i]);
+      start = i;
+      size = 0;
+    }
+    size += n;
+    root = here;
+  }
+  if (ops.length > 0) out.push([start, ops.length]);
+  return out;
+}

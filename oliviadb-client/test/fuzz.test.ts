@@ -5,7 +5,7 @@
 // another exception. FAST_CHECK_RUNS sets the number of runs (default 2000 per property).
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { NativeProtocolError, Rows, decodeDescribe, fuzzFrames } from "../src/native.ts";
 
 const runs = Number(process.env.FAST_CHECK_RUNS ?? 2000);
@@ -24,8 +24,8 @@ test("the seed decodes to one node, so the fuzzing starts deep in the decoders",
   assert.equal(fuzzFrames(SEED), 1);
 });
 
-test("arbitrary bytes decode or are refused as a protocol error", () => {
-  fc.assert(
+test("arbitrary bytes decode or are refused as a protocol error", async () => {
+  await fc.assert(
     fc.property(fc.uint8Array({ maxLength: 4096 }), (b) => {
       fuzzFrames(b);
     }),
@@ -33,12 +33,12 @@ test("arbitrary bytes decode or are refused as a protocol error", () => {
   );
 });
 
-test("mutations of a well-formed DESCRIBE and ROWS pair decode or are refused", () => {
+test("mutations of a well-formed DESCRIBE and ROWS pair decode or are refused", async () => {
   const mutation = fc.array(fc.tuple(fc.nat({ max: SEED.length - 1 }), fc.integer({ min: 0, max: 255 })), {
     minLength: 1,
     maxLength: 8,
   });
-  fc.assert(
+  await fc.assert(
     fc.property(mutation, fc.nat({ max: SEED.length }), (edits, cut) => {
       const b = SEED.slice(0, Math.max(cut, 3));
       for (const [i, v] of edits) if (i < b.length) b[i] = v;

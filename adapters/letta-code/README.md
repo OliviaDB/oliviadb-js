@@ -13,6 +13,9 @@ Letta's current source no longer holds that server, so there is no store to plug
 
 On npm from 0.7.0:
 
+The mod runs inside Letta Code: it needs the Letta Code CLI (`npm install -g @letta-ai/letta-code`)
+and a Letta login.
+
 ```sh
 letta install npm:@olivia-db/letta-code
 export OLIVIADB_URL=https://localhost:8443 OLIVIADB_API_KEY=...   # read and write, not an admin key

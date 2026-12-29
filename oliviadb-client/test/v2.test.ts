@@ -4,6 +4,7 @@
 // arithmetic by hand, and the retry design 9.4 for the controller.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import {
   AttemptFailed,
   Change,
@@ -11,10 +12,12 @@ import {
   Decimal,
   Find,
   PlainDate,
+  RUNTIME_ABI,
   Ref,
   Reported,
   RetryBudgets,
   RetryError,
+  VERSION,
   Version,
   W,
   decodeKeyPart,
@@ -85,7 +88,7 @@ test("decimals: exact, value order, scale kept, number refused", () => {
   assert.ok(Decimal.parse("0.000000000000000001").compare(Decimal.parse("0")) > 0);
 });
 
-test("key text vectors (RFC 3986 unreserved set; ~ is reserved)", () => {
+test("key text vectors (as the server writes keys; ~ is reserved)", () => {
   const v: [string, string][] = [
     ["C1", "C1"],
     ["a/b", "a%2Fb"],
@@ -97,6 +100,7 @@ test("key text vectors (RFC 3986 unreserved set; ~ is reserved)", () => {
     ["$s", "%24s"],
     ["é", "%C3%A9"],
     ["a-b_c.d", "a-b_c.d"],
+    ["a:b", "a:b"],
   ];
   for (const [raw, enc] of v) {
     assert.equal(encodeKeyPart(raw), enc);
@@ -277,6 +281,21 @@ test("a find reads hits with and without a root", () => {
   assert.throws(() => new Find("T", ["a", "b"], ["1"], (n) => n), /one value/);
 });
 
+test("a find reads the canonical shape=v2 answer (items/node)", () => {
+  // OliviaDB/oliviadb#565, server shape.rs (GET /v1/find/<type>?shape=v2): items[] with node.
+  const f = new Find("Customer/Card", ["pan"], ["4111"], (n) => (n as { key: { id: string } }).key.id);
+  const a = f.answer({
+    index: "card_by_pan",
+    next: "ab",
+    items: [
+      { path: "Customer/C1/Card/1", record: "Customer/C1", node: { key: { id: "C1" }, fields: {} } },
+      { path: "Customer/C2/Card/1", record: "Customer/C2" },
+    ],
+  });
+  assert.deepEqual([a.index, a.next], ["card_by_pan", "ab"]);
+  assert.deepEqual([a.hits[0].root, a.hits[1].root, a.hits[1].path], ["C1", undefined, "Customer/C2/Card/1"]);
+});
+
 // OliviaDB/oliviadb#341: `private` and the `mode` parameter are TypeScript checks only; plain
 // JavaScript must meet the same refusals.
 test("Decimal: no public constructor and a rounding mode is required at run time", () => {
@@ -297,4 +316,12 @@ test("Decimal.fromDigits refuses negative, fractional, NaN and over-wide scales"
   assert.throws(() => Decimal.fromDigits(false, "5", 64), /63 digits/);
   assert.throws(() => Decimal.fromDigits(false, "0".repeat(200), 0), /63 digits/);
   assert.equal(Decimal.fromDigits(true, "5", 2).toString(), "-0.05");
+});
+
+// OliviaDB/oliviadb#1140: generated API 2 code reads VERSION and RUNTIME_ABI from @olivia-db/client/v2
+// without touching the filesystem so it compiles and runs identically in CommonJS and ESM.
+test("v2 exports VERSION equal to package.json and RUNTIME_ABI", () => {
+  const pkg = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")) as { version: string };
+  assert.equal(VERSION, pkg.version);
+  assert.equal(RUNTIME_ABI, 2);
 });

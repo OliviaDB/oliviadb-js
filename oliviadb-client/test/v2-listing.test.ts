@@ -77,11 +77,27 @@ test("a cursor is of one listing and order and carries the state", async () => {
     accounts(true, "C2").after(cursor),
     accounts(true).descending().after(cursor),
     accounts(true).after(new Cursor("zz")),
+    accounts(true).after(new Cursor(cursor.toString().slice(0, -1))),
+    accounts(true).after(new Cursor(cursor.toString() + "0")),
+    accounts(true).after(new Cursor("")),
   ])
     await assert.rejects(async () => f.db.list(wrong), /cursor/);
   assert.equal(f.asked.length, 1);
   await f.db.list(accounts(true).after(new Cursor(cursor.toString())));
   assert.equal(f.asked[1], "/v1/aggregates/Customer/C1/Account?after=A1&as_of=9");
+});
+
+test("the text of a cursor", async () => {
+  const f = db([["A1"], "A1", 9]);
+  assert.equal((await f.db.list(accounts(true))).cursor?.toString(), "ol1.WyI5IiwiQTEiXQ.829b4aa3bb3610d4");
+});
+
+test("a cursor of 0.7.0 goes on", async () => {
+  // What 0.7.0 gave out: the hex of ["listing","order","state","next"].
+  const older = Buffer.from('["Customer/C1/Account","asc","9","A1"]').toString("hex");
+  const f = db([["A2"], null, 9]);
+  await f.db.list(accounts(true).after(new Cursor(older)));
+  assert.equal(f.asked[0], "/v1/aggregates/Customer/C1/Account?after=A1&as_of=9");
 });
 
 test("a bound names the leading parts of a key", () => {

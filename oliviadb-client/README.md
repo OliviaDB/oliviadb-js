@@ -64,6 +64,164 @@ JSON frame with an error status and an ERROR frame are one error. `ReconnectingN
 restart or failover, trying the nodes in order: it sends again a request that never left and a
 read, never a write that was sent.
 
+## Your classes are the model
+
+[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/typescript/start/) is the guide.
+
+A class extends the node of a [code-first schema](#links) and is what the client reads, writes and
+returns. No decorators, so it runs under Node's type stripping.
+
+`bank.ts`, the model and its schema:
+
+```ts
+import { aggregate, child, condition, f, k, schema, t } from "@olivia-db/client/schema";
+import { entity, type Refusal } from "@olivia-db/client/model";
+
+/** What the condition `funds` raises when it refuses a write. */
+export class InsufficientFunds extends Error {
+  constructor(_refusal: Refusal) {
+    super("insufficient funds");
+  }
+}
+
+const posting = child("Posting", {
+  key: [k("ref", t.string(36))],
+  unique: true,
+  fields: { amount: f(t.decimal(12, 2)) },
+});
+
+const account = aggregate("Account", {
+  key: [k("number", t.string(12))],
+  fields: { owner: f(t.string(80)), balance: f(t.decimal(12, 2)) },
+  children: { postings: posting },
+  conditions: { funds: condition("after balance >= 0", { raises: InsufficientFunds }) },
+});
+
+export class Account extends entity(account) {}
+export class Posting extends entity(posting) {}
+export const CLASSES = [Account, Posting];
+
+export default schema("bank", 1, {
+  aggregates: [account],
+  profiles: [
+    {
+      name: "app",
+      service: "dev",
+      settings: ["consistency strong", "idempotency keep 1d"],
+      grants: ["get Account/{id}/**", "insert Account", "update Account/{id}", "insert Account/{id}/Posting"],
+    },
+  ],
+});
+```
+
+`app.ts`:
+
+```ts
+import { OliviaDbClient } from "@olivia-db/client";
+import { Decimal, EntityDb, type Tx } from "@olivia-db/client/model";
+import SCHEMA, { Account, CLASSES, InsufficientFunds, Posting } from "./bank.ts";
+
+const client = new OliviaDbClient({
+  baseUrl: process.env.OLIVIADB_URL ?? "http://127.0.0.1:8443",
+  apiKey: process.env.OLIVIADB_API_KEY!,
+});
+const db = await EntityDb.open(client, SCHEMA, CLASSES); // fails here if classes and schema differ
+const accounts = db.repository(Account);
+const ann = db.ref(Account, "A-1"); // an address: nothing is read yet
+
+await db.insert(new Account({ number: "A-1", owner: "Ann", balance: Decimal.parse("100.00") }));
+
+const account = await accounts.get(ann);
+account.owner = "Ann Baker";
+await db.save(account); // refused if somebody else changed the account since it was read
+
+function withdraw(tx: Tx, amount: Decimal, ref: string): void {
+  tx.increment(ann, (a) => a.balance, amount.neg());
+  tx.require(ann, (a) => a.funds); // balance >= 0 after the transaction, or nothing is written
+  tx.insertUnder(ann, new Posting({ ref, amount: amount.neg() }));
+}
+
+await db.runTxn(async (tx) => withdraw(tx, Decimal.parse("30.00"), "p-1"));
+try {
+  await db.runTxn(async (tx) => withdraw(tx, Decimal.parse("500.00"), "p-2"));
+} catch (refused) {
+  if (!(refused instanceof InsufficientFunds)) throw refused;
+  console.log("refused:", refused.message);
+}
+
+const read = await accounts.get(ann, { fetch: (a) => [a.postings] });
+const postings = [];
+for await (const p of read.postings) postings.push(`${p.ref} ${p.amount}`);
+console.log(read.owner, String(read.balance), postings);
+```
+
+In a transaction, first read, then write: what `tx.get` and `tx.find` read is checked again at the
+commit, and `work` runs again when it changed. With `runTxn(work, { key })` the work of a key that has
+committed is not run again (`AlreadyCommitted` carries its stored result). Listings take the options of
+the typed facade (`from`, `to`, `limit`, `after`, `descending`, `where`, `asOf`, `snapshot`);
+`fetch: (c) => [c.orders]` reads a node with its children at one version.
+
+### What the key may read and write
+
+`EntityDb.open` compares each class with what the server's data catalog says of the key's profile
+(a server with the capability `catalog.fields`, 0.7.1):
+
+* A field that the profile neither reads nor writes, or a masked field whose type is not a string,
+  is a `SchemaError` that names it. A field the profile does not show is never read as `null`.
+* A key that may only read part of a node uses a projection (`projection(customerNode, ["name"])`),
+  given to `open` in place of the class.
+* A field that one grant shows and another leaves out throws `NotLoaded` where a read did not give
+  it. Where row rules apply, `NotFoundError` says that the node may be hidden.
+* Idempotency keys are made only where the profile declares `idempotency keep`.
+
+Against an older server, or with a key without the read scope, the fields are not checked and `open`
+says so in one warning. Over the native protocol the catalog itself is `NativeClient.catalog()`
+(capability `catalog.native`).
+
+## Loading many rows with the typed layer
+
+`db.insertMany(rows, toFields)` of `Db2` takes rows of a draft and the keys of its node, and
+`db.insertManyAuto(drafts, toFields, EntryKey, [customer])` nodes whose last key part the server
+assigns. **It is not one transaction**: the rows are cut into transactions of at most `chunk`
+(default 100), each all or none, and the first that fails stops the rest. For all or nothing use
+`db.transaction`.
+
+```ts
+const answer = await db.insertMany(rows, toFields, { idempotencyKey: "load-2026-12-25" });
+if (!answer.allInserted)
+  for (const part of answer.transactions) console.log(part.first, part.last, part.state, part.error);
+```
+
+With `idempotencyKey` the call can be run again after a lost connection: with the same key, rows
+and `chunk`, what committed is replayed and the rest runs, so no row is stored twice, also not
+with assigned keys. Other rows or another `chunk` under the key are refused (409
+`idempotency-conflict`). The rows are then also cut where the root changes. If the server still
+refuses a transaction as too large, the call stops and `answer.advice` says how to go on. The
+profile must say `idempotency keep`, and a repeat is safe only within that time. Without a key a
+repeat after a failure inserts again.
+
+## Access tokens that expire
+
+With OAuth, give a function instead of the string. It is asked shortly before the token's `exp` and
+after a 401, once for all requests that wait:
+
+```ts
+const client = new OliviaDbClient({ baseUrl, token: () => identity.accessToken() });
+const native = ReconnectingNativeClient.tls(["db:7655"], "bearer", () => identity.accessToken(), { caFile });
+```
+
+A request refused with 401 is sent once more when the function then gives another token (a write too:
+401 is answered before any work). The reconnecting native client opens a new connection before `exp`.
+A single `NativeClient` asks once.
+
+The function gives the service's own token, never the current user's: the client keeps the token until
+shortly before it expires, or a 401, and shares it between all requests, so a function that reads the
+signed-in user would send one user's token with another user's request.
+
+The native clients also take named options, with the credential named as the HTTP client names it:
+`NativeClient.connect({ host, port, token })`, `ReconnectingNativeClient.connect({ nodes, apiKey })`
+(TLS unless `tls: false`).
+
 ## Await every write
 
 Every write of the typed API (`db.insert`, `db.update`, `db.put`, `db.delete`, `t.update...` inside
@@ -140,6 +298,15 @@ holds nothing for it. `NativeClient.changes`, `changesStarted` and `OliviaDbClie
 streams, not resumed. A server older than 0.6 does no credit: a native stream then keeps at most
 `highWaterMark` frames (4096) and fails with `change buffer full`.
 
+A result of a version 2 write and a change record say what happened in one set of words
+(the type `Outcome`): `result.outcome`, `change.outcome` is `"inserted"`, `"updated"`, `"deleted"`,
+`"checked"`, `"read"`, `"moved"` or `"copied"`; a word of a newer server keeps its text.
+
+A result and a change record give the node's key as the generated key class, so no code takes a
+path apart: `const step = t.lastStep()` after a step of the transaction, then
+`written.nodeKey(step, NoteKey)`, also for a key the server assigned and for a twin's identity;
+`change.nodeKey(NoteKey)` likewise.
+
 ## Reading and searching agent state
 
 `client.stateGetMany(namespace, keys)` reads up to 100 keys in one request (`POST /v1/state/get_many`, servers
@@ -173,3 +340,36 @@ API](https://docs.olivia-db.com/latest/migration-0.6/).
 * Release notes of the server (they apply to the server this client talks to): <https://github.com/OliviaDB/oliviadb/releases>
 
 Licence: Apache-2.0.
+### Cases of a `variant on` as subclasses
+
+A node with `discriminator` and `cases` is a base class and one class for each case; the application
+writes no discriminator field:
+
+```ts
+const partyNode = aggregate("Party", {
+  key: [k("id", t.string(32))],
+  fields: { name: f(t.string(80)) },
+  discriminator: "kind",
+  cases: {
+    person: { code: "P", fields: { born: f(t.date) } },
+    company: { code: "C", fields: organisation }, // members that share one `fields` object
+    trust: { code: "T", fields: organisation }, //   share one block of the variant
+  },
+});
+class Party extends entity(partyNode) {}
+class Person extends variant(Party, "person") {}
+class Organisation extends variant(Party, "company", "trust") {}
+class OtherParty extends unknownCase(Party) {} // a member a newer schema added
+type AnyParty = Person | Organisation; // narrows on `kind`
+```
+
+Give `open` the base and every case class. `db.repository(Party)` reads each node as its case's
+class; `db.repository(Person)` lists people only, and its `get` of a company throws `OtherCase`. A
+case field cannot be optional. Without an unknown case, reading a member with no class is a
+`SchemaError` naming the node; with it the node can be saved in its common fields and deleted.
+Deploy `unknownCase` in a service that is released separately from the schema.
+
+A save never changes the case. `db.changeCase(party, new Person({...}))` (also `tx.changeCase`)
+sends one update guarded by what `party` was read at: the old case's fields and their index entries
+are removed with it, `party` is stale and the new object is the node.
+

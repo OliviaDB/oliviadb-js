@@ -16,6 +16,7 @@ import { OliviaDbClient } from "@olivia-db/client";
 import { jsonSchema, tool, wrapLanguageModel } from "ai";
 import type { LanguageModelMiddleware, Tool } from "ai";
 
+/** Configuration for {@link oliviaDbMemoryTools} and {@link withOliviaDbMemory}. */
 export interface MemoryOptions {
   client: OliviaDbClient;
   /** OliviaDB thread the agent's episodes go to (e.g. the user or chat id). */
@@ -40,7 +41,18 @@ export type OliviaDbMemoryTools = {
   rememberFact: Tool<{ text: string; entity?: string; attr?: string; value?: string }, string>;
 };
 
-/** Tools an agent calls itself to search and extend its long-term memory. */
+/**
+ * Tools an agent calls itself to search and extend its long-term memory.
+ *
+ * @example
+ * ```ts
+ * import { OliviaDbClient } from "@olivia-db/client";
+ * import { oliviaDbMemoryTools } from "@olivia-db/ai-sdk";
+ * const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: "dev-key" });
+ * const tools = oliviaDbMemoryTools({ client, thread: "user-1", budget: 400 });
+ * console.log(Object.keys(tools));
+ * ```
+ */
 export function oliviaDbMemoryTools({
   client,
   thread,
@@ -337,6 +349,10 @@ async function sweepPieces(client: OliviaDbClient, chatId: string, root: string[
   }
 }
 
+/**
+ * Load all persisted UI messages for `chatId` from OliviaDB agent state (default root
+ * `["ai-sdk", "chats"]`). Returns an empty array if the chat does not exist.
+ */
 export async function loadChat<T = unknown>(
   client: OliviaDbClient,
   chatId: string,
@@ -361,6 +377,7 @@ export async function loadChat<T = unknown>(
   }
 }
 
+/** Delete the stored head and all message pieces for `chatId` under `root`. */
 export async function deleteChat(
   client: OliviaDbClient,
   chatId: string,

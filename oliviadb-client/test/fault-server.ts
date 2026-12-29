@@ -50,6 +50,10 @@ const ANSWERS: Record<string, [number, boolean, string, string?]> = {
   "503-retry-after": [503, true, "unavailable", "1"],
   "503-bare": [503, true, "unavailable"],
   "503-final": [503, false, "unavailable"],
+  // the first copy of a request gets no answer, the next one this
+  "lost-then-503-final": [503, false, "unavailable"],
+  "lost-then-503": [503, true, "unavailable"],
+  "504-then-503": [503, true, "unavailable"],
   ok: [404, false, "not-found"],
 };
 
@@ -176,7 +180,37 @@ export class FaultServer {
   }
 
   private request(c: net.Socket): void {
-    if (this.fault === "reset-after-send") c.destroy();
+    if (
+      this.fault === "reset-after-send" ||
+      ((this.fault === "lost-then-503-final" || this.fault === "lost-then-503") && this.requests === 1)
+    )
+      c.destroy();
+    else if (this.fault === "504-then-503" && this.requests === 1)
+      this.answer(
+        c,
+        504,
+        {
+          type: "https://olivia-db.com/problems/outcome-unknown",
+          status: 504,
+          detail: "committed on this node, not confirmed by the standby",
+          retryable: true,
+        },
+        undefined,
+        "10",
+      );
+    else if (this.fault === "504-then-503" || this.fault === "lost-then-503")
+      this.answer(
+        c,
+        503,
+        {
+          type: "https://olivia-db.com/problems/unavailable",
+          status: 503,
+          detail: "standby behind: durable writes blocked",
+          retryable: true,
+        },
+        undefined,
+        "10",
+      );
     else if (this.fault === "timeout-after-send") this.later(4000, () => c.destroy());
     else if (this.fault.startsWith("stream-error")) {
       const retry = this.fault.endsWith("retryable");
@@ -191,11 +225,11 @@ export class FaultServer {
     }
   }
 
-  private answer(c: net.Socket, status: number, body: object, after?: string): void {
+  private answer(c: net.Socket, status: number, body: object, after?: string, afterMs?: string): void {
     const b = JSON.stringify(body);
     c.write(
       `HTTP/1.1 ${status} X\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(b)}\r\n` +
-        `${after ? `Retry-After: ${after}\r\n` : ""}\r\n${b}`,
+        `${after ? `Retry-After: ${after}\r\n` : ""}${afterMs ? `Retry-After-Ms: ${afterMs}\r\n` : ""}\r\n${b}`,
     );
   }
 
@@ -225,8 +259,38 @@ export class FaultServer {
         }
         if (op !== 0x10) continue;
         this.requests++;
-        if (this.fault === "reset-after-send") c.resetAndDestroy();
-        else if (this.fault === "timeout-after-send") this.later(4000, () => c.destroy());
+        if (
+          this.fault === "reset-after-send" ||
+          ((this.fault === "lost-then-503-final" || this.fault === "lost-then-503") && this.requests === 1)
+        )
+          c.resetAndDestroy();
+        else if (this.fault === "504-then-503" && this.requests === 1) {
+          const p = Buffer.from(
+            JSON.stringify({
+              type: "https://olivia-db.com/problems/outcome-unknown",
+              status: 504,
+              detail: "committed on this node, not confirmed by the standby",
+              retryable: true,
+            }),
+          );
+          const head = Buffer.alloc(2);
+          head.writeUInt16BE(504);
+          const sz = p.length >= 128 ? Buffer.from([(p.length & 0x7f) | 0x80, p.length >> 7]) : Buffer.from([p.length]);
+          c.write(frame(0x14, stream, Buffer.concat([head, sz, p])));
+        } else if (this.fault === "504-then-503" || this.fault === "lost-then-503") {
+          const p = Buffer.from(
+            JSON.stringify({
+              type: "https://olivia-db.com/problems/unavailable",
+              status: 503,
+              detail: "standby behind: durable writes blocked",
+              retryable: true,
+            }),
+          );
+          const head = Buffer.alloc(2);
+          head.writeUInt16BE(503);
+          const sz = p.length >= 128 ? Buffer.from([(p.length & 0x7f) | 0x80, p.length >> 7]) : Buffer.from([p.length]);
+          c.write(frame(0x14, stream, Buffer.concat([head, sz, p])));
+        } else if (this.fault === "timeout-after-send") this.later(4000, () => c.destroy());
         else {
           const [status, retryable, kind] = ANSWERS[this.fault];
           c.write(errorFrame(stream, status, retryable, kind));

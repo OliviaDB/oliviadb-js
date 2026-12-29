@@ -33,8 +33,9 @@ for pair in x86_64-unknown-linux-gnu:linux-x86_64 aarch64-unknown-linux-gnu:linu
     mkdir -p "$(dirname "$out")"
     cp "$lib" "$out"
   done
-  # The notices of the crates linked into the addons go with them (OliviaDB/oliviadb#953).
-  cp "$work/oliviadb-$tag-$target/THIRD_PARTY.md" oliviadb-embedded/THIRD_PARTY.md
-  cp "$work/oliviadb-$tag-$target/THIRD_PARTY.md" oliviadb-dli/THIRD_PARTY.md
+  # The notices of the crates linked into each addon go with it, and no others (OliviaDB/oliviadb#953,
+  # #1123): the release SBOM reads them.
+  cp "$work/oliviadb-$tag-$target/THIRD_PARTY_LICENSES-embedded-node.txt" oliviadb-embedded/THIRD_PARTY.md
+  cp "$work/oliviadb-$tag-$target/THIRD_PARTY_LICENSES-dli-node.txt" oliviadb-dli/THIRD_PARTY.md
 done
 find oliviadb-embedded/native oliviadb-dli/native -type f

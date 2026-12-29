@@ -7,6 +7,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbClient } from "../src/index.ts";
 import { Db, Path, TxnClosedError, V, type Txn } from "../src/dsl.ts";
+import { Db2, Txn2, Version } from "../src/v2.ts";
 
 const shelf = {
   type: "Shelf",
@@ -75,4 +76,47 @@ test("an awaited updateChecked still works", async () => {
     await t.updateChecked(node, (m) => ({ ...(m as object), label: "new" }));
   });
   assert.equal(txns().length, 1);
+});
+
+const insert2 = (d: { label: string }) => ({ label: d.label });
+const key2 = [{ tpath: "Shelf", wire: { id: "b" }, names: ["id"] }] as never;
+
+test("API 2: an operation added after the transaction was sent, or after its run ended, is an error", async () => {
+  const { sent, txns } = fixture();
+  const fetch: typeof globalThis.fetch = async (url, init) => {
+    const u = typeof url === "string" ? url : url instanceof URL ? url.href : url.url;
+    sent.push({ url: u, body: init?.body ? JSON.parse(init.body as string) : undefined });
+    const body = { version: "8", results: [{ op: "inserted", path: "Shelf/b" }] };
+    return new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+  };
+  const db = new Db2(new OliviaDbClient({ baseUrl: "http://127.0.0.1:1", apiKey: "k", fetch, retries: 0 }));
+  const late = (t: Txn2) => {
+    assert.throws(() => t.insert({ label: "z" }, insert2, key2), TxnClosedError);
+    assert.throws(() => t.delete(key2), TxnClosedError);
+    assert.throws(() => t.unchangedSince(key2, Version.parse("1")), TxnClosedError);
+  };
+  let kept: Txn2 | undefined;
+  await db.runTxn((t) => {
+    kept = t;
+    t.insert({ label: "y" }, insert2, key2);
+  });
+  late(kept!);
+  await db.transaction((t) => {
+    kept = t;
+    t.insert({ label: "y" }, insert2, key2);
+  });
+  late(kept!);
+  await assert.rejects(
+    db.runTxn((t) => {
+      kept = t;
+      throw new Error("no");
+    }),
+    /no/,
+  );
+  late(kept!);
+  const own = new Txn2(db, 1);
+  own.insert({ label: "y" }, insert2, key2);
+  await db.send(own);
+  late(own);
+  assert.equal(txns().length, 3, "nothing is sent for the late operations");
 });

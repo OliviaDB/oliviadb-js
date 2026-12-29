@@ -271,3 +271,81 @@ async function streamEnd(fault: string, retryable: boolean | undefined): Promise
 
 test("stream-end/retryable", () => streamEnd("stream-error-retryable", true));
 test("stream-end/final", () => streamEnd("stream-error-final", false));
+
+// OliviaDB/oliviadb#659: a refusal of the second copy says nothing about the first.
+for (const transport of ["http", "native"])
+  test(`a keyed write whose resend is refused stays an unknown outcome (${transport})`, async () => {
+    const s = await setup("lost-then-503-final", transport, false);
+    try {
+      const e = await call(s, transport, "keyed-write");
+      assert.ok(e instanceof OutcomeUnknownError, String(e));
+      assert.equal(s.bad!.requests, 2);
+    } finally {
+      s.close();
+    }
+  });
+
+// OliviaDB/oliviadb#1230: once a copy of a write got 504 outcome-unknown (case a) or no answer
+// (case b), retries that give up on 503 end as OutcomeUnknownError with the last refusal in text.
+for (const fault of ["504-then-503", "lost-then-503"]) {
+  test(`remember ${fault} ends as OutcomeUnknownError with last refusal`, async () => {
+    const s = await FaultServer.start(fault, "http");
+    const c = new OliviaDbClient({
+      baseUrl: `http://127.0.0.1:${s.port}`,
+      apiKey: "k",
+      retries: 1,
+      retryForMs: 100,
+    });
+    try {
+      await assert.rejects(
+        () => c.remember({ thread: "t", text: "x", step_id: "s1" }),
+        (e: unknown) =>
+          e instanceof OutcomeUnknownError && String(e).includes("standby behind: durable writes blocked"),
+      );
+      assert.ok(s.requests >= 2, `expected retries, saw ${s.requests}`);
+    } finally {
+      c.close();
+      s.close();
+    }
+  });
+
+  test(`keyed write http ${fault} ends as OutcomeUnknownError with last refusal`, async () => {
+    const s = await FaultServer.start(fault, "http");
+    const c = new OliviaDbClient({
+      baseUrl: `http://127.0.0.1:${s.port}`,
+      apiKey: "k",
+      retries: 1,
+      retryForMs: 100,
+    });
+    try {
+      await assert.rejects(
+        () => c.requestKeyed("POST", "/v1/aggregates/Note/n1", { fields: { a: 1 } }, "k1"),
+        (e: unknown) =>
+          e instanceof OutcomeUnknownError && String(e).includes("standby behind: durable writes blocked"),
+      );
+      assert.ok(s.requests >= 2, `expected retries, saw ${s.requests}`);
+    } finally {
+      c.close();
+      s.close();
+    }
+  });
+
+  test(`keyed txn native ${fault} ends as OutcomeUnknownError with last refusal`, async () => {
+    const s = await FaultServer.start(fault, "native");
+    const c = ReconnectingNativeClient.tcp([`127.0.0.1:${s.port}`], "token", "k", TIMEOUT, {
+      retries: 1,
+      retryForMs: 100,
+    });
+    try {
+      await assert.rejects(
+        () => c.txn({ idempotency_key: "pay-1", ops: [] }),
+        (e: unknown) =>
+          e instanceof OutcomeUnknownError && String(e).includes("standby behind: durable writes blocked"),
+      );
+      assert.ok(s.requests >= 2, `expected retries, saw ${s.requests}`);
+    } finally {
+      c.close();
+      s.close();
+    }
+  });
+}

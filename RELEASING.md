@@ -7,7 +7,9 @@ It is tagged after the core release has published its GitHub Release (its native
 
 1. `./check.sh` green on `main` against the core release it goes with (`OLIVIADB_CORE`).
 2. Set the version to X.Y.Z (`version` in the `package.json` of every workspace) and move the `[Unreleased]` section of `CHANGELOG.md`
-   to `[X.Y.Z] - YYYY-MM-DD`: the release notes are taken from it. Commit (`git commit -s`).
+   to `[X.Y.Z] - YYYY-MM-DD`: the release notes are taken from it. Run `npm run build -w @olivia-db/client`, which
+   writes `oliviadb-client/src/version.ts` (`VERSION`) from `package.json`, and commit it with the rest (`git commit -s`).
+   `check.sh` and the release fail when the committed file is stale.
 3. `git tag -s vX.Y.Z -m "OliviaDB for JavaScript X.Y.Z"` and `git push origin vX.Y.Z`.
 4. The tag runs `.github/workflows/release.yml`. First it asks npm whether it trusts the workflow for every package (`tools/npm_publisher_check.mjs`): a missing trusted publisher stops the run before anything is built. Then the packages (`npm pack`; `@olivia-db/embedded` and `@olivia-db/dli` with the libraries of the core's release), `SHA256SUMS` and an SPDX SBOM on a GitHub Release, and every workspace that is not private on npm with provenance by trusted publishing (no token, environment `npm`) when the repository variable `OLIVIADB_NPM_PUBLISH` is `true`. Running the workflow by hand only does the first step.
 5. Check the GitHub Release (archives, `SHA256SUMS`, SBOM) and the registry.

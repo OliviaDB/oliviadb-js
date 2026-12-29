@@ -30,6 +30,8 @@ step "REUSE compliance"
 # At release preparation (a release-* branch): no CHANGELOG entry of the next trunk was carried into the
 # section being released without its change (tools/check_carried_entries.py).
 python3 -m unittest tools/test_check_carried_entries.py
+# The release SBOM describes the built packages (tools/release-sbom.py, OliviaDB/oliviadb#1123).
+python3 -B tools/test_release_sbom.py
 case "$(git rev-parse --abbrev-ref HEAD)" in release-*) git fetch -q origin && python3 tools/check_carried_entries.py ;; esac
 if command -v reuse >/dev/null 2>&1; then reuse lint
 elif command -v uvx >/dev/null 2>&1; then uvx --from 'reuse[charset-normalizer]' reuse lint
@@ -38,6 +40,9 @@ step "npm ci"
 npm ci --no-audit --no-fund
 step build
 npm run -s build --workspaces
+# The build writes src/version.ts from package.json: the committed file must be what it writes.
+git diff --exit-code -- oliviadb-client/src/version.ts ||
+  { echo "oliviadb-client/src/version.ts was stale: commit the file the build wrote"; exit 1; }
 step typecheck
 npm run -s typecheck --workspaces
 npx tsc -p examples
@@ -45,6 +50,8 @@ step lint
 python3 -m unittest tools/test_check_large_files.py
 python3 tools/check_large_files.py
 python3 tools/check_publish_list.py  # every package is published by the release
+node --test tools/test_check_api_docs.mjs
+node tools/check_api_docs.mjs --stats
 npx eslint .
 npx prettier --check .
 step "live server"

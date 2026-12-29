@@ -374,3 +374,25 @@ test("CLI handles --help, -h, unknown flags, model errors, and missing OLIVIADB_
     else process.env.OLIVIADB_CLI = prev;
   }
 });
+
+test("a keyed child that says neither unique nor duplicate is named when the schema is emitted", () => {
+  const said = (mark: { unique?: boolean; duplicate?: boolean }) => {
+    const order = child("Order", { key: [k("number", t.string(8))], fields: {}, ...mark });
+    const shop = aggregate("Shop", { key: [k("id", t.string(8))], fields: {}, children: [order] });
+    const warnings: string[] = [];
+    const warn = console.warn;
+    console.warn = (m: string) => void warnings.push(m);
+    try {
+      return { text: schema("twins", 1, { aggregates: [shop] }).olv(), warnings };
+    } finally {
+      console.warn = warn;
+    }
+  };
+  const neither = said({});
+  assert.match(neither.text, /child Order \[number: string\(8\)\] duplicate \{/);
+  assert.deepEqual(neither.warnings, [
+    "Shop/Order: says neither unique nor duplicate; 0.7 emits duplicate, 0.8 will emit unique; write the one you mean",
+  ]);
+  assert.deepEqual(said({ unique: true }).warnings, []);
+  assert.deepEqual(said({ duplicate: true }).warnings, []);
+});

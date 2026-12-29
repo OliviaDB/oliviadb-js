@@ -11,7 +11,7 @@ Tested with `@langchain/langgraph-checkpoint` 1.2.3.
 ## Install
 
 ```sh
-npm install @olivia-db/langgraph @olivia-db/client @langchain/langgraph-checkpoint @langchain/core
+npm install @olivia-db/langgraph @olivia-db/client @langchain/langgraph-checkpoint @langchain/core @langchain/langgraph
 ```
 
 `@langchain/core` (>=1.5.5 <2) and `@langchain/langgraph-checkpoint` (>=1.2.3 <2) are peer dependencies, so the
@@ -20,11 +20,21 @@ server's pages are at most 1000, and the store follows the cursors.
 
 ## Example
 
+A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data
+ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certificate in
+`oliviadb-ca.pem` (`docker cp <container>:/data/tls/server.pem oliviadb-ca.pem`); run with
+`NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem`:
+
 ```ts
 import { OliviaDbClient } from "@olivia-db/client";
 import { OliviaDBSaver, OliviaDBStore } from "@olivia-db/langgraph";
+import { END, MessagesAnnotation, START, StateGraph } from "@langchain/langgraph";
 
 const client = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_API_KEY });
+const builder = new StateGraph(MessagesAnnotation)
+  .addNode("support", () => ({ messages: [] }))
+  .addEdge(START, "support")
+  .addEdge("support", END);
 const graph = builder.compile({ checkpointer: new OliviaDBSaver(client), store: new OliviaDBStore(client) });
 await graph.invoke({ messages: [] }, { configurable: { thread_id: "support-1" } });
 ```

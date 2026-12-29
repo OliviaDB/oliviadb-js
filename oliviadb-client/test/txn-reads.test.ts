@@ -12,7 +12,6 @@ import {
   StaleRecordError,
 } from "../src/index.ts";
 import { Db, Path, V, type CanDelete, type CanGet } from "../src/dsl.ts";
-import { noTxnIds } from "./no-txn-ids.ts";
 
 const fields = { count: { name: "count", conv: V.int, required: true } };
 const shelf = {
@@ -28,7 +27,14 @@ const shelf = {
 };
 const at = { type: shelf, path: Path.root("Shelf").key("a") } as unknown as CanGet<unknown> & CanDelete<unknown>;
 
+// What the server lists (`GET /v1/capabilities`), as far as these tests care.
+const CAPABLE = ["txn.idempotency", "txn.idempotency-lookup"];
+
 function fixture(...txn: [number, unknown][]) {
+  return fixtureOf(CAPABLE, ...txn);
+}
+
+function fixtureOf(features: string[], ...txn: [number, unknown][]) {
   const sent: Record<string, unknown>[] = [];
   let version = 6;
   const fetch: typeof globalThis.fetch = async (url, init) => {
@@ -38,6 +44,8 @@ function fixture(...txn: [number, unknown][]) {
     if (u.endsWith("/v1/txn")) {
       sent.push(JSON.parse(init!.body as string) as Record<string, unknown>);
       [status, answer] = txn.shift() ?? assert.fail(`one more txn than expected: ${init!.body as string}`);
+    } else if (u.endsWith("/v1/capabilities")) {
+      answer = { features };
     } else {
       // Each read finds the node one version newer: somebody else keeps writing it.
       answer = {
@@ -56,7 +64,7 @@ function fixture(...txn: [number, unknown][]) {
       new OliviaDbClient({
         baseUrl: "http://127.0.0.1:1",
         apiKey: "k",
-        fetch: noTxnIds(fetch),
+        fetch, // answers `/v1/capabilities` itself: no `txn.id`, so no transaction handle is added
         retries: 0,
         retryForMs: 0,
       }),
@@ -140,13 +148,23 @@ test("a version the run did not read is refused without a second run", async () 
   assert.equal(sent.length, 1);
 });
 
-test("a server that does not know the lookup is not supported", async () => {
-  // What a 0.6.5 server answers to a request without `ops`.
-  const { db } = fixture(
-    [422, { ...problem("invalid-request"), detail: "ops: an array" }],
-    [422, { ...problem("invalid-request"), detail: "idempotency_key: the profile keeps no result" }],
-  );
-  await assert.rejects(db.txnResult("k"), NotSupportedError);
+test("a server without the lookup is not supported whatever it answers", async () => {
+  // OliviaDB/oliviadb#1193. What a 0.6.13 server (recorded from the release binary) and a 0.6.5 server
+  // answer, and what each lists: no `txn.idempotency-lookup`.
+  for (const detail of ['unknown member "lookup" of a transaction (it takes: ops, idempotency_key)', "ops: an array"]) {
+    const old = fixtureOf(["txn.idempotency", "txn.returning"], [422, { ...problem("invalid-request"), detail }]);
+    await assert.rejects(
+      old.db.txnResult("k"),
+      (e) => e instanceof NotSupportedError && e.message.includes("txn.idempotency-lookup"),
+    );
+  }
+});
+
+test("a refusal of a server with the lookup stands", async () => {
+  const { db } = fixture([
+    422,
+    { ...problem("invalid-request"), detail: "idempotency_key: the profile keeps no result" },
+  ]);
   await assert.rejects(db.txnResult("k"), (e) => e instanceof InvalidRequestError && !(e instanceof NotSupportedError));
 });
 

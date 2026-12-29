@@ -7,7 +7,18 @@ import { InvalidRequestError } from "../src/index.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { OliviaDbError, OutcomeUnknownError } from "../src/index.ts";
-import { Db2, Decimal, Version, W, condValue, nodePath, required, type Handle, type NodeKey } from "../src/v2.ts";
+import {
+  Db2,
+  Decimal,
+  Version,
+  W,
+  condValue,
+  nodePath,
+  required,
+  type Handle,
+  type NodeKey,
+  Written2,
+} from "../src/v2.ts";
 import type { CanDelete, CanInsert, CanPut, CanUpdate } from "../src/v2.ts";
 
 // A generated key of a type every write is granted on.
@@ -158,6 +169,26 @@ test("a delete takes conditions and no after", async () => {
     { op: "delete", path: "Customer/C1", if_version: "2", if_exists: true },
   ]);
   await assert.rejects(db.delete([CustomerKey.at({ id: "C1" })], { after: [{ cond: {} }] }), /no after/);
+});
+
+// sdk-dsl.md 3.10, the table of the words of the server and the outcomes.
+test("a result says what happened in the words of the outcome table", () => {
+  const table: Array<[string, string]> = [
+    ["insert", "inserted"],
+    ["update", "updated"],
+    ["delete", "deleted"],
+    ["unchanged", "checked"],
+    ["check", "checked"],
+    ["read", "read"],
+    ["move", "moved"],
+    ["copy", "copied"],
+    ["constructor", "constructor"],
+  ];
+  const w = new Written2({ version: "7", results: table.map(([op]) => ({ op })) });
+  assert.deepEqual(
+    w.results.map((r) => r.outcome),
+    table.map(([, outcome]) => outcome),
+  );
 });
 
 test("a typed condition member is a value or a comparison", () => {

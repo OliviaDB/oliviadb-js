@@ -20,36 +20,156 @@
   <a href="CONTRIBUTING.md">Contributing</a>
 </p>
 
-The TypeScript client of OliviaDB's network API and the adapters that connect agent frameworks
-to OliviaDB's agent memory. Apache-2.0 (`LICENSE`).
+[OliviaDB](https://olivia-db.com) is the next-generation database for the agentic enterprise, where business
+applications and AI agents operate on the same transactional data. This is its TypeScript client: your own classes
+as business records, ACID transactions, queries, history and change streams, together with memory and
+state for AI agents and adapters for the agent frameworks. Apache-2.0 (`LICENSE`).
 
 ## Quick start
 
-A server from the core image, its generated API key and certificate, and the client from npm:
+You write two classes and a program that saves an account, withdraws money in a transaction and is
+refused when the balance would go below zero. You need Node.js 22.18 or later (it runs TypeScript files
+as they are) and Docker.
 
 ```sh
-docker run -d --name oliviadb -p 8443:8443 -v oliviadb-data:/data ghcr.io/oliviadb/oliviadb:0.7.1
-until curl -fsk https://localhost:8443/readyz; do sleep 1; done
-docker cp oliviadb:/data/tls/server.pem oliviadb-ca.pem
-export OLIVIADB_API_KEY=$(docker exec oliviadb cat /data/api-key) NODE_EXTRA_CA_CERTS=$PWD/oliviadb-ca.pem
-mkdir oliviadb-quickstart && cd oliviadb-quickstart && npm init -y >/dev/null
-npm install @olivia-db/client
-cat > quickstart.mjs <<'JS'
+npm init -y && npm pkg set type=module
+npm install @olivia-db/client@^0.7.1
+```
+
+`bank.ts`. A node says what is stored: the key, the fields, the children and the conditions. A class that
+extends `entity(node)` is what you read and write. The profile says what the program may do.
+
+```ts
+import { aggregate, child, condition, f, k, schema, t } from "@olivia-db/client/schema";
+import { entity, type Refusal } from "@olivia-db/client/model";
+
+/** What the condition `funds` raises when it refuses a write. */
+export class InsufficientFunds extends Error {
+  constructor(_refusal: Refusal) {
+    super("insufficient funds");
+  }
+}
+
+const posting = child("Posting", {
+  key: [k("ref", t.string(36))],
+  unique: true,
+  fields: { amount: f(t.decimal(12, 2)) },
+});
+
+const account = aggregate("Account", {
+  key: [k("number", t.string(12))],
+  fields: { owner: f(t.string(80)), balance: f(t.decimal(12, 2)) },
+  children: { postings: posting },
+  conditions: { funds: condition("after balance >= 0", { raises: InsufficientFunds }) },
+});
+
+export class Account extends entity(account) {}
+export class Posting extends entity(posting) {}
+export const CLASSES = [Account, Posting];
+
+export default schema("bank", 1, {
+  aggregates: [account],
+  profiles: [
+    {
+      name: "app",
+      service: "dev",
+      settings: ["consistency strong", "idempotency keep 1d"],
+      grants: ["get Account/{id}/**", "insert Account", "update Account/{id}", "insert Account/{id}/Posting"],
+    },
+  ],
+});
+```
+
+`app.ts`:
+
+```ts
+import { OliviaDbClient } from "@olivia-db/client";
+import { Decimal, EntityDb, type Tx } from "@olivia-db/client/model";
+import SCHEMA, { Account, CLASSES, InsufficientFunds, Posting } from "./bank.ts";
+
+const client = new OliviaDbClient({
+  baseUrl: "https://localhost:8443",
+  apiKey: process.env.OLIVIADB_API_KEY!,
+  caFile: "server.pem",
+});
+const db = await EntityDb.open(client, SCHEMA, CLASSES); // fails here if classes and schema differ
+const accounts = db.repository(Account);
+const ann = db.ref(Account, "A-1"); // an address: nothing is read yet
+
+await db.insert(new Account({ number: "A-1", owner: "Ann", balance: Decimal.parse("100.00") }));
+
+const account = await accounts.get(ann);
+account.owner = "Ann Baker";
+await db.save(account); // refused if somebody else changed the account since it was read
+
+function withdraw(tx: Tx, amount: Decimal, ref: string): void {
+  tx.increment(ann, (a) => a.balance, amount.neg());
+  tx.require(ann, (a) => a.funds); // balance >= 0 after the transaction, or nothing is written
+  tx.insertUnder(ann, new Posting({ ref, amount: amount.neg() }));
+}
+
+await db.runTxn(async (tx) => withdraw(tx, Decimal.parse("30.00"), "p-1"));
+try {
+  await db.runTxn(async (tx) => withdraw(tx, Decimal.parse("500.00"), "p-2"));
+} catch (refused) {
+  if (!(refused instanceof InsufficientFunds)) throw refused;
+  console.log("refused:", refused.message);
+}
+
+const read = await accounts.get(ann, { fetch: (a) => [a.postings] });
+const postings = [];
+for await (const p of read.postings) postings.push(`${p.ref} ${p.amount}`);
+console.log(read.owner, String(read.balance), postings);
+```
+
+Write the schema from the classes, start a server that has it (with a new key for the principal `dev`),
+take the certificate it made and run the program. `docker rm -f oliviadb` removes the server with its data.
+
+```sh
+npx oliviadb-schema bank.ts --out schema.olv
+export OLIVIADB_API_KEY=$(openssl rand -hex 24)
+docker run -d --name oliviadb -p 127.0.0.1:8443:8443 \
+  -e OLIVIADB_API_KEY -e OLIVIADB_PRINCIPAL=dev -e OLIVIADB_DEMO=0 \
+  -e OLIVIADB_SCHEMA=/schema.olv -v "$PWD/schema.olv:/schema.olv:ro" \
+  ghcr.io/oliviadb/oliviadb:0.7.1
+until docker cp oliviadb:/data/tls/server.pem server.pem 2>/dev/null &&
+  curl -fs --cacert server.pem -o /dev/null https://localhost:8443/readyz; do sleep 0.5; done
+node app.ts
+```
+
+It prints:
+
+```text
+refused: insufficient funds
+Ann Baker 70.00 [ 'p-1 -30.00' ]
+```
+
+The classes of your model go over HTTPS (`OliviaDbClient`).
+[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/typescript/start/) explains every
+step and shows the server without Docker (`oliviadb dev`).
+
+## Memory and state for agents
+
+The same server and client keep what an agent learns, beside the business data. It needs no schema; this
+program uses the key and the certificate of the server above (or of any server).
+
+```ts
 import { OliviaDbClient } from "@olivia-db/client";
 
-const db = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_API_KEY });
+const db = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_API_KEY, caFile: "server.pem" });
 await db.remember({ thread: "t1", step_id: "ann-1", text: "Ann works at Acme.",
   facts: [{ entity: "Ann", attr: "employer", value: "Acme" }] });
 console.log((await db.recall({ query: "Where does Ann work?", budget: 300 })).text);
 console.log((await db.stateUpdate({ namespace: ["demo"], key: "visits", ops: [{ op: "inc", path: "/n", by: 1 }] })).value);
-JS
-node quickstart.mjs
 ```
+
+## Failures, retries and certificates
 
 `baseUrl` may list every node of a high-availability pair; the client follows the primary.
 Failures throw `OliviaDbError` (an RFC 9457 problem document); retryable ones are retried
 as the network API defines. Transaction times and ids above 2^53 - 1 arrive as strings
-(`u64()` gives a bigint).
+(`u64()` gives a bigint). Give
+`caFile` the certificate of a server that signed its own.
 
 ## Native protocol
 

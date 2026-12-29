@@ -1,10 +1,12 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # @olivia-db/client
 
-The TypeScript client of [OliviaDB](https://olivia-db.com/)'s network API: agent memory
-(remember, recall), agent state, layer-1 reads and writes of aggregates, change streams, and
-the native protocol (`@olivia-db/client/native`, Node.js: one connection, many requests,
-rows decoded only when a field is read). A list of node URLs fails over to the primary.
+The TypeScript client of [OliviaDB](https://olivia-db.com/), the next-generation database for the agentic
+enterprise, where business applications and AI agents operate on the same transactional data. Your own
+classes are business records, saved and read as a whole, changed in ACID transactions, queried, with
+history and change streams; the same server keeps memory and state for AI agents. The native protocol is
+`@olivia-db/client/native` (Node.js: one connection, many requests). A list of node URLs fails over to
+the primary of a high-availability pair.
 
 ## Install
 
@@ -32,46 +34,17 @@ A version (`asOf`, `unchangedSince`, `getVersioned`) is a `bigint` or its decima
 
 ## Example
 
-A server from the core image (`docker run -d -p 8443:8443 -v oliviadb-data:/data
-ghcr.io/oliviadb/oliviadb`), its API key in `OLIVIADB_API_KEY` and its certificate in
-`NODE_EXTRA_CA_CERTS`:
+You write two classes and a program that saves an account, withdraws money in a transaction and is
+refused when the balance would go below zero. You need Node.js 22.18 or later (it runs TypeScript files
+as they are) and Docker.
 
-```ts
-import { OliviaDbClient } from "@olivia-db/client";
-
-const db = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_API_KEY });
-await db.remember({ thread: "t1", step_id: "ann-1", text: "Ann works at Acme.",
-  facts: [{ entity: "Ann", attr: "employer", value: "Acme" }] });
-console.log((await db.recall({ query: "Where does Ann work?", budget: 300 })).text);
+```sh
+npm init -y && npm pkg set type=module
+npm install @olivia-db/client@^0.7.1
 ```
 
-Failures throw `OliviaDbError` (an RFC 9457 problem document); retryable ones are retried as
-the network API defines. A refusal is of a subclass a caller can handle apart: `NotFoundError`,
-`ConflictError`, `PreconditionFailedError`, `ForbiddenError`, `AuthenticationError` (401), `InvalidRequestError`,
-`UnavailableError` (not done: sending it again is safe) and `OutcomeUnknownError` (a write that
-was sent and whose answer did not come: read before you write again); the problem's members are
-`e.index`, `e.existing`, `e.grant`, `e.limit`, `e.field` and `e.target`. Transport failures are
-these errors too (the `TypeError` of `fetch` is their `cause`). After a request was sent and no
-answer came, reads, `remember` with a `step_id` and writes under an idempotency key are sent again
-(to the next node); any other write ends as `OutcomeUnknownError`. A request gives up after `timeoutMs` (30 s). A server
-with a certificate of its own: `caFile` (or `ca`); `NODE_TLS_REJECT_UNAUTHORIZED=0` does not turn
-the certificate check off. `client.close()` (or `using client = ..`) ends
-the client.
-
-The native protocol (`NativeClient`) times out too (`timeout(ms)`, 30 s) and fails the same way: a
-JSON frame with an error status and an ERROR frame are one error. `ReconnectingNativeClient`
-(`ReconnectingNativeClient.tcp(["db1:7000", "db2:7000"], "token", key)`) connects again after a
-restart or failover, trying the nodes in order: it sends again a request that never left and a
-read, never a write that was sent.
-
-## Your classes are the model
-
-[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/typescript/start/) is the guide.
-
-A class extends the node of a [code-first schema](#links) and is what the client reads, writes and
-returns. No decorators, so it runs under Node's type stripping.
-
-`bank.ts`, the model and its schema:
+`bank.ts`. A node says what is stored: the key, the fields, the children and the conditions. A class that
+extends `entity(node)` is what you read and write. The profile says what the program may do.
 
 ```ts
 import { aggregate, child, condition, f, k, schema, t } from "@olivia-db/client/schema";
@@ -122,8 +95,9 @@ import { Decimal, EntityDb, type Tx } from "@olivia-db/client/model";
 import SCHEMA, { Account, CLASSES, InsufficientFunds, Posting } from "./bank.ts";
 
 const client = new OliviaDbClient({
-  baseUrl: process.env.OLIVIADB_URL ?? "http://127.0.0.1:8443",
+  baseUrl: "https://localhost:8443",
   apiKey: process.env.OLIVIADB_API_KEY!,
+  caFile: "server.pem",
 });
 const db = await EntityDb.open(client, SCHEMA, CLASSES); // fails here if classes and schema differ
 const accounts = db.repository(Account);
@@ -154,6 +128,37 @@ const postings = [];
 for await (const p of read.postings) postings.push(`${p.ref} ${p.amount}`);
 console.log(read.owner, String(read.balance), postings);
 ```
+
+Write the schema from the classes, start a server that has it (with a new key for the principal `dev`),
+take the certificate it made and run the program. `docker rm -f oliviadb` removes the server with its data.
+
+```sh
+npx oliviadb-schema bank.ts --out schema.olv
+export OLIVIADB_API_KEY=$(openssl rand -hex 24)
+docker run -d --name oliviadb -p 127.0.0.1:8443:8443 \
+  -e OLIVIADB_API_KEY -e OLIVIADB_PRINCIPAL=dev -e OLIVIADB_DEMO=0 \
+  -e OLIVIADB_SCHEMA=/schema.olv -v "$PWD/schema.olv:/schema.olv:ro" \
+  ghcr.io/oliviadb/oliviadb:0.7.1
+until docker cp oliviadb:/data/tls/server.pem server.pem 2>/dev/null &&
+  curl -fs --cacert server.pem -o /dev/null https://localhost:8443/readyz; do sleep 0.5; done
+node app.ts
+```
+
+It prints:
+
+```text
+refused: insufficient funds
+Ann Baker 70.00 [ 'p-1 -30.00' ]
+```
+
+The classes of your model go over HTTPS (`OliviaDbClient`).
+[Ten minutes to a first object](https://docs.olivia-db.com/latest/sdk2/typescript/start/) explains every
+step and shows the server without Docker (`oliviadb dev`).
+
+## Your classes are the model
+
+The [example](#example) above is such a model: a class extends the node of a [code-first schema](#links)
+and is what the client reads, writes and returns. No decorators, so it runs under Node's type stripping.
 
 In a transaction, first read, then write: what `tx.get` and `tx.find` read is checked again at the
 commit, and `work` runs again when it changed. With `runTxn(work, { key })` the work of a key that has
@@ -331,6 +336,42 @@ most 10 s (`BUSY_RETRY_MS`), pausing 50 ms growing to 1 s. `busyRetry(ms)` chang
 `Change`, `Reported`, the retry controller). `Ref.codecOf<User>()` is the reference codec typed to its target, a
 `Codec<Ref<User>>`; `Ref.codec` is unchanged. How to move generated code over: [Moving to the 0.6 typed
 API](https://docs.olivia-db.com/latest/migration-0.6/).
+
+## Memory and state for agents
+
+The same server and client keep what an agent learns, beside the business data. It needs no schema; this
+program uses the key and the certificate of the server above (or of any server).
+
+```ts
+import { OliviaDbClient } from "@olivia-db/client";
+
+const db = new OliviaDbClient({ baseUrl: "https://localhost:8443", apiKey: process.env.OLIVIADB_API_KEY, caFile: "server.pem" });
+await db.remember({ thread: "t1", step_id: "ann-1", text: "Ann works at Acme.",
+  facts: [{ entity: "Ann", attr: "employer", value: "Acme" }] });
+console.log((await db.recall({ query: "Where does Ann work?", budget: 300 })).text);
+console.log((await db.stateUpdate({ namespace: ["demo"], key: "visits", ops: [{ op: "inc", path: "/n", by: 1 }] })).value);
+```
+
+## Failures, retries and certificates
+
+Failures throw `OliviaDbError` (an RFC 9457 problem document); retryable ones are retried as
+the network API defines. A refusal is of a subclass a caller can handle apart: `NotFoundError`,
+`ConflictError`, `PreconditionFailedError`, `ForbiddenError`, `AuthenticationError` (401), `InvalidRequestError`,
+`UnavailableError` (not done: sending it again is safe) and `OutcomeUnknownError` (a write that
+was sent and whose answer did not come: read before you write again); the problem's members are
+`e.index`, `e.existing`, `e.grant`, `e.limit`, `e.field` and `e.target`. Transport failures are
+these errors too (the `TypeError` of `fetch` is their `cause`). After a request was sent and no
+answer came, reads, `remember` with a `step_id` and writes under an idempotency key are sent again
+(to the next node); any other write ends as `OutcomeUnknownError`. A request gives up after `timeoutMs` (30 s). A server
+with a certificate of its own: `caFile` (or `ca`); `NODE_TLS_REJECT_UNAUTHORIZED=0` does not turn
+the certificate check off. `client.close()` (or `using client = ..`) ends
+the client.
+
+The native protocol (`NativeClient`) times out too (`timeout(ms)`, 30 s) and fails the same way: a
+JSON frame with an error status and an ERROR frame are one error. `ReconnectingNativeClient`
+(`ReconnectingNativeClient.tcp(["db1:7000", "db2:7000"], "token", key)`) connects again after a
+restart or failover, trying the nodes in order: it sends again a request that never left and a
+read, never a write that was sent.
 
 ## Links
 

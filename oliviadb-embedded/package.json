@@ -1,7 +1,7 @@
 {
   "name": "@olivia-db/embedded",
   "version": "0.7.1",
-  "description": "The OliviaDB aggregate engine in the Node.js process, for tests and tools (N-API addon)",
+  "description": "OliviaDB inside the Node.js process, with its data on disk or in memory (N-API addon)",
   "license": "Apache-2.0",
   "homepage": "https://olivia-db.com/",
   "bugs": {
